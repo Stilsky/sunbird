@@ -171,6 +171,42 @@ pub struct Symbols {
 
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
 
+/// Attaches a `Node::wrap_gpui` callback (`vtbl` + `token` inside `Rc<u64>`) to
+/// a fresh `Rc<Node>` pointer. Returns `true` if `node_wrap` is available and
+/// the slot was written.
+///
+/// # Safety
+///
+/// `node` must point to a live, valid `Rc<Node>` allocated by Discord.
+pub unsafe fn wrap_node_gpui(
+   node: *mut *mut c_void,
+   token: u64,
+   vtbl: &'static crate::gpui::RcFnVtbl,
+) -> bool {
+   let Some(w) = SYMBOLS.get().and_then(|s| s.text.node_wrap.as_ref()) else {
+      return false;
+   };
+   let Some(rc_ptr) = crate::gpui::alloc_rc_u64(token) else {
+      return false;
+   };
+   // SAFETY: `make_mut`, `interactivity_mut`, and `drop_slot` were decoded from
+   // Discord's `Node::wrap_gpui` and operate on the live `Rc<Node>`.
+   unsafe {
+      let node_data = (w.make_mut)(node);
+      let inter = (w.interactivity_mut)(node_data);
+      let slot = inter.add(w.slot_offset);
+      (w.drop_slot)(slot);
+      slot
+         .cast::<*mut crate::gpui::RcInner>()
+         .write_unaligned(rc_ptr);
+      slot
+         .add(8)
+         .cast::<*const crate::gpui::RcFnVtbl>()
+         .write_unaligned(vtbl);
+   }
+   true
+}
+
 /// Hooks the header builders' name and timestamp calls, from `DllMain`.
 pub fn install(image: &Image<'static>, found: Result<Located, String>) {
    let (symbols, sites, time_sites, frame) = match found {

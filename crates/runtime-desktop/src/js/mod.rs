@@ -69,6 +69,8 @@ pub struct Desktop<'js> {
    pub channels:         RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
+   /// `phoenix.ui.addProfileTab` registrations by id, priority, and handler.
+   pub profile_tabs:     RefCell<Vec<(u64, i32, std::rc::Rc<ui::ProfileTab<'js>>)>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
@@ -178,6 +180,23 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       context_menu::sync_actions(meta);
    }
    drop(actions);
+
+   let mut profile_tabs = registry.profile_tabs.borrow_mut();
+   let before_tabs = profile_tabs.len();
+   profile_tabs.retain(|(_, _, tab)| tab.plugin != name);
+   if profile_tabs.len() != before_tabs {
+      crate::profile::sync_tabs(
+         profile_tabs
+            .iter()
+            .map(|(id, priority, tab)| crate::profile::ProfileTabMeta {
+               id:       *id,
+               title:    tab.title.clone(),
+               priority: *priority,
+            })
+            .collect(),
+      );
+   }
+   drop(profile_tabs);
 
    registry
       .page_buttons

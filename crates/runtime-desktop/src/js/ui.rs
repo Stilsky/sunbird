@@ -1022,13 +1022,47 @@ fn open_page<'js>(
    Ok(obj)
 }
 
-/// A `phoenix.ui.addProfileTab`. Desktop has no profile tabs, so it is a
-/// message action that shows the tab for the message's author in a page.
-struct ProfileTab<'js> {
-   plugin: String,
-   title:  String,
-   render: Function<'js>,
-   shown:  RefCell<Option<ShownTab>>,
+/// A `phoenix.ui.addProfileTab`, shown in the User Profile modal (and as a
+/// message menu shortcut).
+pub struct ProfileTab<'js> {
+   pub plugin: String,
+   pub title:  String,
+   render:     Function<'js>,
+   shown:      RefCell<Option<ShownTab>>,
+}
+
+/// Opens a registered `addProfileTab` for `user_id` from the native User
+/// Profile modal.
+pub fn open_profile_tab(engine: &Engine, tab_id: u64, user_id: u64) {
+   engine.with(|ctx| {
+      let Some(tab) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         registry
+            .profile_tabs
+            .borrow()
+            .iter()
+            .find(|(id, ..)| *id == tab_id)
+            .map(|(_, _, tab)| Rc::clone(tab))
+      }) else {
+         return;
+      };
+      show_tab(&ctx, &tab, user_id.to_string(), TabShow::Open);
+   });
+}
+
+fn sync_profile_tabs(ctx: &Ctx<'_>) {
+   if let Some(registry) = ctx.userdata::<Desktop<'_>>() {
+      let tabs = registry
+         .profile_tabs
+         .borrow()
+         .iter()
+         .map(|(id, priority, tab)| crate::profile::ProfileTabMeta {
+            id:       *id,
+            title:    tab.title.clone(),
+            priority: *priority,
+         })
+         .collect();
+      crate::profile::sync_tabs(tabs);
+   }
 }
 
 /// The page a [`ProfileTab`] is on, the key its page buttons are under, and
@@ -1086,10 +1120,24 @@ fn add_profile_tab<'js>(
       parent: None,
       replace: None,
    })?;
+   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      registry
+         .profile_tabs
+         .borrow_mut()
+         .push((id, priority, Rc::clone(&tab)));
+   }
+   sync_profile_tabs(ctx);
 
    let closer = Rc::clone(&tab);
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
       remove_action(&ctx, id);
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .profile_tabs
+            .borrow_mut()
+            .retain(|(held, ..)| *held != id);
+      }
+      sync_profile_tabs(&ctx);
       if let Some(shown) = closer.shown.borrow_mut().take() {
          modal::close_page(shown.page);
          drop_page_buttons(&ctx, shown.owner);

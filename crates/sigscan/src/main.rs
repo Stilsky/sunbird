@@ -563,6 +563,19 @@ fn check(
                )
             }),
          );
+         report(
+            "profile modal",
+            desktop::profile_modal(ix).map(|m| {
+               format!(
+                  "modal {}, left {}, user_id +{:#x}, node_new {}, node_child {}",
+                  at(m.modal_render),
+                  at(m.left_pane),
+                  m.user_id_offset,
+                  at(m.node_new),
+                  at(m.node_child),
+               )
+            }),
+         );
       },
       // Desktop Phoenix built for arm64, on macOS or Linux.
       Machine::Aarch64 if !image.find_bytes(DESKTOP_GATE).is_empty() => {

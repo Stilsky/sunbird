@@ -4710,6 +4710,106 @@ pub fn profile_banner(image: &Image<'_>) -> Found<ProfileBanner> {
    one("profile banner", &found)
 }
 
+/// Full User Profile modal render, its left bio/note column (`Rc<Node>`), and
+/// the `Node::new` / `Node::child` builders used to append plugin sections.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProfileModal {
+   pub modal_render:   usize,
+   pub left_pane:      usize,
+   pub user_id_offset: usize,
+   pub node_new:       usize,
+   pub node_child:     usize,
+}
+
+/// Locates Desktop Phoenix's full User Profile modal render and left-pane
+/// builder (`Member Since` + `Click to add a note`, called by the modal that
+/// loads `Mutual Friends`).
+pub fn profile_modal(ix: &crate::index::Index<'_>) -> Found<ProfileModal> {
+   use crate::index::Op;
+
+   let member_since: std::collections::HashSet<usize> = ix
+      .literal(b"Member Since")
+      .into_iter()
+      .map(|f| f.start)
+      .collect();
+   let mutual_friends: std::collections::HashSet<usize> = ix
+      .literal(b"Mutual Friends")
+      .into_iter()
+      .map(|f| f.start)
+      .collect();
+
+   let mut found = Vec::new();
+   for left in ix.literal(b"Click to add a note") {
+      if !member_since.contains(&left.start) {
+         continue;
+      }
+      for modal in left.callers() {
+         if !mutual_friends.contains(&modal.start) {
+            continue;
+         }
+         if found
+            .iter()
+            .any(|p: &ProfileModal| p.modal_render == modal.start && p.left_pane == left.start)
+         {
+            continue;
+         }
+         let steps = modal.steps();
+         let head = &steps[..steps.len().min(64)];
+         let Some(arg0) = ix.isa.arg(0) else {
+            continue;
+         };
+         let mut copies = vec![arg0];
+         let mut user_id_offset = None;
+         let mut saw_branch = false;
+         let mut node_new = None;
+         for step in head {
+            match step.op {
+               Op::Branch { .. } => saw_branch = true,
+               Op::Call(target) if saw_branch && node_new.is_none() => {
+                  node_new = Some(target);
+               },
+               Op::Move { dst, src } if copies.contains(&src) => copies.push(dst),
+               Op::Load {
+                  base,
+                  offset,
+                  size: 8,
+                  ..
+               } if user_id_offset.is_none()
+                  && copies.contains(&base)
+                  && (0x08..0x40).contains(&offset) =>
+               {
+                  user_id_offset = usize::try_from(offset).ok();
+               },
+               _ => {},
+            }
+         }
+         let node_child = steps.iter().enumerate().find_map(|(at, step)| {
+            if step.op != Op::Call(left.start) {
+               return None;
+            }
+            steps[at + 1..].iter().take(12).find_map(|next| {
+               match next.op {
+                  Op::Call(target) => Some(target),
+                  _ => None,
+               }
+            })
+         });
+         if let (Some(user_id_offset), Some(node_new), Some(node_child)) =
+            (user_id_offset, node_new, node_child)
+         {
+            found.push(ProfileModal {
+               modal_render: modal.start,
+               left_pane: left.start,
+               user_id_offset,
+               node_new,
+               node_child,
+            });
+         }
+      }
+   }
+   one("profile modal", &found)
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;

@@ -36,6 +36,7 @@ mod modal;
 mod notices;
 mod onboarding;
 mod os;
+mod profile;
 mod ready;
 mod recovery;
 mod relative_time;
@@ -277,6 +278,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("spotify", || spotify::install(&ix));
    feature("relative_time", || relative_time::install(&image, &ix));
    feature("view_icons", || view_icons::install(&image));
+   feature("profile", || profile::install(&image, &ix));
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));

@@ -1229,6 +1229,60 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    Builder { sym }.push_any(parent, child)
 }
 
+/// Builds an empty GPUI `AnyElement` (`div().into_any()`).
+pub fn empty_any() -> Option<RawAnyElement> {
+   let sym = SYMBOLS.get()?;
+   let b = Builder { sym };
+   let mut out = RawAnyElement([0; layout::ANY_ELEMENT]);
+   b.write_any(b.v_stack(0.0), &raw mut out);
+   Some(out)
+}
+
+/// Builds the native GPUI section appended under Note in the full User Profile
+/// modal for registered `phoenix.ui.addProfileTab` plugins (such as `ReviewDB`).
+pub fn build_profile_tabs_section(
+   tabs: &[(u64, String)],
+   click_vtbl: &'static RcFnVtbl,
+   make_token: impl Fn(u64) -> u64,
+) -> Option<RawAnyElement> {
+   if tabs.is_empty() {
+      return None;
+   }
+   let sym = SYMBOLS.get()?;
+   let b = Builder { sym };
+   let mut root = b.v_stack(8.0);
+   b.style_div(&mut root, |s| {
+      let [top, ..] = s.at.padding;
+      s.length(top, gpui_px(12.0));
+   });
+   root = b.push_div(root, b.divider());
+
+   let mut row = b.h_row(8.0, false);
+   for (tab_id, title) in tabs {
+      let token = make_token(*tab_id);
+      let Some(rc_ptr) = alloc_rc_u64(token) else {
+         continue;
+      };
+      let mut btn = new_button(
+         sym,
+         &format!("sunbird-profile-tab-{tab_id}"),
+         title,
+         BtnVariant::Secondary,
+         BtnSize::Small,
+         click_vtbl,
+         rc_ptr,
+      );
+      let mut next = RawDiv::zeroed();
+      // SAFETY: appends native Mana `Button` directly into `row`.
+      unsafe { (sym.div_child_button)(&raw mut next, &raw mut row, &raw mut btn) };
+      row = next;
+   }
+   root = b.push_div(root, row);
+   let mut out = RawAnyElement([0; layout::ANY_ELEMENT]);
+   b.write_any(root, &raw mut out);
+   Some(out)
+}
+
 pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
    let str_into_any = SYMBOLS.get()?.str_into_any?;
    let mut ss = SharedString::from_str(text);
