@@ -215,8 +215,8 @@ const history = phoenix.ui.addMessageAccessory({
     const text = entry.changes
       .map((change) =>
         change.removed
-          ? `Removed ${change.text} · ${clock(change.at)}`
-          : `${change.text || "(empty)"} · edited ${clock(change.at)}`,
+          ? `Removed attachment: ${change.text}`
+          : `${change.text || "(empty)"} (edited)`,
       )
       .join("\n");
     // Red with the rest of a deleted message.

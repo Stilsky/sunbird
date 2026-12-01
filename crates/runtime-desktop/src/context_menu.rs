@@ -170,8 +170,6 @@ static WORKER_TX: OnceLock<mpsc::Sender<PendingClick>> = OnceLock::new();
 /// Which items a plugin submenu lists when it opens.
 #[derive(Clone, Copy)]
 enum SubmenuKind {
-   /// All visible top-level plugin actions, grouped under one `Plugins` entry.
-   Plugins,
    /// Children of one plugin submenu action (`action.parent == Some(id)`).
    Action(u64),
 }
@@ -471,12 +469,15 @@ unsafe extern "C" fn build_context_menu_detour(
       return out;
    }
 
-   if message_id == 0 || sret.is_null() || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+   if message_id == 0 || sret.is_null() {
       return out;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      append_plugin_actions(syms, sret, message_id, channel_id);
+      strip_native_items(syms, sret, &["mark-unread", "share-link", "tts"]);
+      if ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
+         append_plugin_actions(syms, sret, message_id, channel_id);
+      }
    });
    out
 }
@@ -625,6 +626,47 @@ fn push_action_entries(
    }
 }
 
+/// Removes native `MenuItem`s whose inline short id is in `hidden_ids` from
+/// `vec`, preserving the order of the remaining items.
+fn strip_native_items(syms: &MenuSymbols, vec: *mut RawMenuVec, hidden_ids: &[&str]) {
+   let Some(id_at) = syms.id_offset else {
+      return;
+   };
+   let size = syms.layout.size;
+   // SAFETY: `vec` is the live `Vec<MenuItem>` built by `orig_build`, with
+   // `(*vec).len` contiguous items of `size` bytes each.
+   let (ptr, mut count) = unsafe { ((*vec).ptr.cast::<u8>(), (*vec).len) };
+   if ptr.is_null() || count == 0 {
+      return;
+   }
+   let mut i = 0;
+   while i < count {
+      // SAFETY: `i < count`, so `ptr.add(i * size)` is within `vec`'s buffer.
+      let item = unsafe { std::slice::from_raw_parts(ptr.add(i * size), size) };
+      let matched = hidden_ids.iter().any(|id| {
+         u8::try_from(id.len()).is_ok_and(|len| {
+            item.get(id_at) == Some(&len)
+               && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id.as_bytes())
+         })
+      });
+      if matched {
+         let tail = count - i - 1;
+         if tail > 0 {
+            // SAFETY: shifts the remaining `tail` items left by one slot inside
+            // the same `Vec` allocation; overlapping copy uses `ptr::copy`.
+            unsafe {
+               ptr::copy(ptr.add((i + 1) * size), ptr.add(i * size), tail * size);
+            }
+         }
+         count -= 1;
+         // SAFETY: `vec` is valid and `count` is the new logical length.
+         unsafe { (*vec).len = count };
+      } else {
+         i += 1;
+      }
+   }
+}
+
 /// Replaces a native `MenuItem` whose inline short id matches `target_id` in
 /// place inside `vec`. Returns `true` if a matching slot was overwritten.
 fn replace_native_item(
@@ -677,22 +719,18 @@ fn append_plugin_actions(
       return;
    }
 
-   let mut top_level_fallback: Vec<&ActionMeta> = Vec::new();
-   let mut submenu_actions: Vec<&ActionMeta> = Vec::new();
+   let mut top_level: Vec<&ActionMeta> = Vec::new();
    for action in visible {
-      if let Some(target_id) = action.replace.as_deref() {
-         if let Some(mut item) = action_item(syms, action, message_id, channel_id)
-            && replace_native_item(syms, vec, target_id, &mut item)
-         {
-            continue;
-         }
-         top_level_fallback.push(action);
-      } else {
-         submenu_actions.push(action);
+      if let Some(target_id) = action.replace.as_deref()
+         && let Some(mut item) = action_item(syms, action, message_id, channel_id)
+         && replace_native_item(syms, vec, target_id, &mut item)
+      {
+         continue;
       }
+      top_level.push(action);
    }
 
-   if top_level_fallback.is_empty() && submenu_actions.is_empty() {
+   if top_level.is_empty() {
       return;
    }
 
@@ -706,49 +744,7 @@ fn append_plugin_actions(
       unsafe { (syms.vec_push)(vec, &raw mut sep) };
    }
 
-   if !top_level_fallback.is_empty() {
-      push_action_entries(
-         syms,
-         vec,
-         &actions,
-         &top_level_fallback,
-         message_id,
-         channel_id,
-      );
-   }
-
-   if submenu_actions.is_empty() {
-      return;
-   }
-
-   if let Some(submenu) = syms.submenu {
-      let root = ActionMeta {
-         id:          0,
-         label:       "Plugins".to_owned(),
-         icon:        None,
-         danger:      false,
-         priority:    0,
-         has_visible: false,
-         parent:      None,
-         replace:     None,
-      };
-      if let Some(mut item) =
-         submenu_item(syms, &submenu, SubmenuKind::Plugins, &root, message_id, channel_id)
-      {
-         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
-         unsafe { (syms.vec_push)(vec, &raw mut item) };
-         return;
-      }
-   }
-
-   push_action_entries(
-      syms,
-      vec,
-      &actions,
-      &submenu_actions,
-      message_id,
-      channel_id,
-   );
+   push_action_entries(syms, vec, &actions, &top_level, message_id, channel_id);
 }
 
 /// Fills in the props, id, icon and danger color of `item`, whose variant
@@ -911,20 +907,6 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
          .read()
          .map_or_else(|_| Vec::new(), |guard| guard.clone());
       match pending.kind {
-         SubmenuKind::Plugins => {
-            let visible: Vec<&ActionMeta> = visible_top_level(&actions, pending.message, pending.channel)
-               .into_iter()
-               .filter(|action| action.replace.is_none())
-               .collect();
-            push_action_entries(
-               syms,
-               out,
-               &actions,
-               &visible,
-               pending.message,
-               pending.channel,
-            );
-         },
          SubmenuKind::Action(parent) => {
             for child in actions
                .iter()
