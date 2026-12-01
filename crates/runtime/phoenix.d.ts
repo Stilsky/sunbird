@@ -1365,6 +1365,7 @@ declare namespace Phoenix {
     svg: string;
     color?: number;
     uri?: string;
+    tooltip?: string;
   }
 
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
@@ -1629,6 +1630,12 @@ declare namespace Phoenix {
     /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop
     /// only.
     disableCallIdle?(timer: "dmCall" | "guildAfk"): Remover;
+    /// Floors relative timestamps (`<t:unix:R>`) instead of rounding them (e.g. 7.6y displays as
+    /// 7 years instead of 8 years) until the returned function runs. Desktop only.
+    floorRelativeTimestamps?(): Remover;
+    /// Makes profile banners clickable to open them in an in-app image lightbox with Open Original
+    /// and Copy URL actions, until the returned function runs. Desktop only.
+    viewProfileBanners?(): Remover;
     /// Collapses the channel sidebar to the server rail until the returned function runs, the
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.

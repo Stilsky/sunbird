@@ -109,6 +109,7 @@ pub struct DesktopAccessory<'js> {
    pub id:       u64,
    pub plugin:   String,
    pub priority: i32,
+   pub header:   bool,
    pub render:   Function<'js>,
 }
 
@@ -175,6 +176,7 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          tint: None,
          icons: Vec::new(),
          end: false,
+         header: false,
       });
    }
    if let Some(obj) = value.as_object() {
@@ -204,14 +206,15 @@ fn parse_rendered(value: &Value<'_>, priority: i32) -> Option<RenderedAccessory>
          tint,
          icons,
          end: false,
+         header: false,
       });
    }
    None
 }
 
-/// `icons: [{ svg, color }]`, registered for drawing. Empty where icons cannot
-/// be drawn, which leaves the text.
-fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>)> {
+/// `icons: [{ svg, color, tooltip }]`, registered for drawing. Empty where icons
+/// cannot be drawn, which leaves the text.
+fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>, Option<String>)> {
    let Ok(Some(list)) = obj.get::<_, Option<Array<'_>>>("icons") else {
       return Vec::new();
    };
@@ -226,7 +229,12 @@ fn parse_icons(obj: &Object<'_>) -> Vec<(&'static str, Option<u32>)> {
             .ok()
             .flatten()
             .map(to_argb);
-         Some((icons::register(&svg)?, color))
+         let tooltip = icon
+            .get::<_, Option<String>>("tooltip")
+            .ok()
+            .flatten()
+            .filter(|tip| !tip.is_empty());
+         Some((icons::register(&svg)?, color, tooltip))
       })
       .collect()
 }
@@ -245,16 +253,9 @@ fn evaluate_accessories_in_ctx<'js>(
       return Vec::new();
    }
 
-   let id_str = message_id.to_string();
-   let Ok(arg) = Object::new(ctx.clone()) else {
+   let Ok(arg) = build_message_context(ctx, message_id, 0, true) else {
       return Vec::new();
    };
-   let _ = arg.set("messageId", id_str.as_str());
-   let _ = arg.set("channelId", Value::new_null(ctx.clone()));
-   let _ = arg.set("currentUserId", Value::new_null(ctx.clone()));
-   if let Ok(reply) = Function::new(ctx.clone(), String::new) {
-      let _ = arg.set("reply", reply);
-   }
 
    let mut out = Vec::new();
    for acc in snapshot {
@@ -265,11 +266,13 @@ fn evaluate_accessories_in_ctx<'js>(
             {
                let mid = message_id;
                let prio = acc.priority;
+               let header = acc.header;
                if let Ok(on_resolve) =
                   Function::new(ctx.clone(), move |ctx: Ctx<'js>, resolved: Value<'js>| {
                      if accessories::is_current(mid, revision)
-                        && let Some(item) = parse_rendered(&resolved, prio)
+                        && let Some(mut item) = parse_rendered(&resolved, prio)
                      {
+                        item.header = header;
                         let mut all = evaluate_sync_only(&ctx, mid, Some((prio, item)));
                         all.sort_by_key(|a| a.priority);
                         accessories::set_rendered_async(mid, all, revision);
@@ -281,7 +284,8 @@ fn evaluate_accessories_in_ctx<'js>(
             }
          },
          Ok(val) => {
-            if let Some(rendered) = parse_rendered(&val, acc.priority) {
+            if let Some(mut rendered) = parse_rendered(&val, acc.priority) {
+               rendered.header = acc.header;
                out.push(rendered);
             }
          },
@@ -308,21 +312,19 @@ fn evaluate_sync_only<'js>(
    let snapshot: Vec<DesktopAccessory<'js>> = registry.accessories.borrow().clone();
    drop(registry);
 
-   let id_str = message_id.to_string();
-   let Ok(arg) = Object::new(ctx.clone()) else {
+   let Ok(arg) = build_message_context(ctx, message_id, 0, true) else {
       return out;
    };
-   let _ = arg.set("messageId", id_str.as_str());
-   let _ = arg.set("channelId", Value::new_null(ctx.clone()));
-   let _ = arg.set("currentUserId", Value::new_null(ctx.clone()));
 
    for acc in snapshot {
       if let Ok(val) = acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx)
          && !val.is_promise()
-         && let Some(rendered) = parse_rendered(&val, acc.priority)
-         && !out.contains(&rendered)
+         && let Some(mut rendered) = parse_rendered(&val, acc.priority)
       {
-         out.push(rendered);
+         rendered.header = acc.header;
+         if !out.contains(&rendered) {
+            out.push(rendered);
+         }
       }
    }
    out
@@ -582,6 +584,10 @@ fn add_message_accessory<'js>(
 
    let render = options.get::<_, Function<'js>>("render")?;
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let header = options
+      .get::<_, Option<String>>("placement")?
+      .as_deref()
+      == Some("header");
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
 
    let count = {
@@ -593,6 +599,7 @@ fn add_message_accessory<'js>(
          id,
          plugin: plugin.to_owned(),
          priority,
+         header,
          render,
       });
       list.len()
@@ -712,6 +719,12 @@ fn build_message_context<'js>(
    if let Some(json) = msg_json
       && let Ok(parsed) = ctx.json_parse(json)
    {
+      if channel_id == 0
+         && let Some(obj) = parsed.as_object()
+         && let Ok(Some(ch)) = obj.get::<_, Option<String>>("channel_id")
+      {
+         arg.set("channelId", ch.as_str())?;
+      }
       arg.set("message", parsed)?;
    } else {
       arg.set("message", Value::new_null(ctx.clone()))?;
@@ -727,32 +740,55 @@ fn build_message_context<'js>(
    Ok(arg)
 }
 
-/// Evaluates an `addMessageAction`'s synchronous `visible(ctx)` predicate.
-pub fn check_action_visible(
+/// Evaluates every requested `addMessageAction`'s synchronous `visible(ctx)`
+/// predicate in one JS turn with a single shared message context, returning
+/// the ids that should be shown.
+pub fn check_actions_visible(
    engine: &Engine,
-   action_id: u64,
+   action_ids: &[u64],
    message_id: u64,
    channel_id: u64,
-) -> bool {
+) -> Vec<u64> {
+   if action_ids.is_empty() {
+      return Vec::new();
+   }
    engine.with(|ctx| {
-      let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.visible.clone()?))
-      }) else {
-         return true;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return true;
-      };
-      match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         Ok(val) if val.is_promise() => true,
-         Ok(val) => val.as_bool().unwrap_or(true),
-         Err(err) => {
-            log::error!("[{plugin}] addMessageAction visible: {err}");
-            false
-         },
+      let checks: Vec<(u64, String, Option<Function<'_>>)> = ctx
+         .userdata::<Desktop<'_>>()
+         .map_or_default(|registry| {
+            let list = registry.actions.borrow();
+            action_ids
+               .iter()
+               .map(|&id| {
+                  list.iter().find(|entry| entry.id == id).map_or_else(
+                     || (id, String::new(), None),
+                     |entry| (id, entry.plugin.clone(), entry.visible.clone()),
+                  )
+               })
+               .collect()
+         });
+      if checks.is_empty() {
+         return action_ids.to_vec();
       }
+      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
+         return action_ids.to_vec();
+      };
+      checks
+         .into_iter()
+         .filter_map(|(id, plugin, visible)| {
+            let Some(visible) = visible else {
+               return Some(id);
+            };
+            match visible.call::<_, Value<'_>>((arg.clone(),)).catch(&ctx) {
+               Ok(val) if val.is_promise() => Some(id),
+               Ok(val) => val.as_bool().unwrap_or(true).then_some(id),
+               Err(err) => {
+                  log::error!("[{plugin}] addMessageAction visible: {err}");
+                  None
+               },
+            }
+         })
+         .collect()
    })
 }
 
@@ -2251,6 +2287,22 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   let floor_owner = plugin.to_owned();
+   ui.set(
+      "floorRelativeTimestamps",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         floor_relative_timestamps(&ctx, &floor_owner)
+      })?,
+   )?;
+
+   let banner_owner = plugin.to_owned();
+   ui.set(
+      "viewProfileBanners",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         view_profile_banners(&ctx, &banner_owner)
+      })?,
+   )?;
+
    let panel_owner = plugin.to_owned();
    ui.set(
       "addUserPanel",
@@ -2721,6 +2773,58 @@ fn disable_call_idle<'js>(
       let mut off = registry.idle_off.borrow_mut();
       off.retain(|&(held, ..)| held != hold);
       call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
+   })
+}
+
+/// `phoenix.ui.floorRelativeTimestamps`, until the returned remover runs.
+fn floor_relative_timestamps<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
+
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let hold = NEXT_HOLD.fetch_add(1, Ordering::Relaxed);
+   registry
+      .floor_relative_time
+      .borrow_mut()
+      .push((hold, plugin.to_owned()));
+   crate::relative_time::set_floor(true);
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      let mut holds = registry.floor_relative_time.borrow_mut();
+      holds.retain(|&(held, _)| held != hold);
+      crate::relative_time::set_floor(!holds.is_empty());
+   })
+}
+
+/// `phoenix.ui.viewProfileBanners`, until the returned remover runs.
+fn view_profile_banners<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
+
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   let hold = NEXT_HOLD.fetch_add(1, Ordering::Relaxed);
+   registry
+      .view_profile_banners
+      .borrow_mut()
+      .push((hold, plugin.to_owned()));
+   crate::view_icons::set_enabled(true);
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      let mut holds = registry.view_profile_banners.borrow_mut();
+      holds.retain(|&(held, _)| held != hold);
+      crate::view_icons::set_enabled(!holds.is_empty());
    })
 }
 

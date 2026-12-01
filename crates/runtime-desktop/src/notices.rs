@@ -106,12 +106,16 @@ pub fn enable() {
 }
 
 /// Shows `notice` and returns its ID, or `None` when banners cannot be drawn
-/// on this build.
+/// on this build. When Sunbird notifications are disabled in settings, returns
+/// `Some(0)` without queuing so callers do not fall back to OS tray popups.
 pub fn show(notice: Notice) -> Option<u64> {
    static NEXT: AtomicU64 = AtomicU64::new(1);
 
    if !READY.load(Ordering::Acquire) {
       return None;
+   }
+   if !crate::config::load().notifications {
+      return Some(0);
    }
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
    {
@@ -126,6 +130,20 @@ pub fn show(notice: Notice) -> Option<u64> {
    }
    crate::modal::force_redraw();
    Some(id)
+}
+
+/// Dismisses every queued or visible banner and redraws.
+pub fn clear() {
+   let had_any = {
+      let mut shown = shown();
+      let had_any = !shown.is_empty();
+      shown.clear();
+      had_any
+   };
+   if had_any {
+      WAKE.notify_all();
+      crate::modal::force_redraw();
+   }
 }
 
 /// Drops banners as they run out and redraws Discord, which nothing else does

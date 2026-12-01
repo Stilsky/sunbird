@@ -38,6 +38,8 @@ mod onboarding;
 mod os;
 mod ready;
 mod recovery;
+mod relative_time;
+mod view_icons;
 #[cfg(windows)]
 mod restart;
 mod server_list;
@@ -273,6 +275,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    feature("spotify", || spotify::install(&ix));
+   feature("relative_time", || relative_time::install(&image, &ix));
+   feature("view_icons", || view_icons::install(&image));
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));

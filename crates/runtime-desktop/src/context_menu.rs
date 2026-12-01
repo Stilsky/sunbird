@@ -121,6 +121,7 @@ pub struct ActionMeta {
 }
 
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIONS_GEN: AtomicU64 = AtomicU64::new(0);
 static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 
 /// Maps an opaque click token stored inside `RcInner::action_id` to the
@@ -164,10 +165,19 @@ static CLICKS: LazyLock<Mutex<ClickTable>> = LazyLock::new(|| {
 });
 static WORKER_TX: OnceLock<mpsc::Sender<PendingClick>> = OnceLock::new();
 
+/// Which items a plugin submenu lists when it opens.
+#[derive(Clone, Copy)]
+enum SubmenuKind {
+   /// All visible top-level plugin actions, grouped under one `Plugins` entry.
+   Plugins,
+   /// Children of one plugin submenu action (`action.parent == Some(id)`).
+   Action(u64),
+}
+
 /// A plugin submenu's children, found again when its builder runs.
 #[derive(Clone, Copy)]
 struct PendingSubmenu {
-   parent:  u64,
+   kind:    SubmenuKind,
    message: u64,
    channel: u64,
 }
@@ -201,6 +211,7 @@ pub fn sync_actions(mut items: Vec<ActionMeta>) {
       *guard = items;
    }
    ACTIVE_COUNT.store(len, Ordering::Release);
+   ACTIONS_GEN.fetch_add(1, Ordering::Release);
    if len > 0 {
       ensure_worker();
    }
@@ -252,6 +263,7 @@ unsafe extern "C" fn menu_action_callback(
       .get(&token)
       .copied();
    if let Some(click) = click {
+      ACTIONS_GEN.fetch_add(1, Ordering::Release);
       let _ = ensure_worker().send(click);
    }
 }
@@ -502,6 +514,112 @@ pub fn menu_message(id: u64) -> Option<String> {
       .map(|(.., json)| json.clone())
 }
 
+struct VisibleCache {
+   message:    u64,
+   channel:    u64,
+   generation: u64,
+   at:         std::time::Instant,
+   ids:        Vec<u64>,
+}
+
+/// Cached `visible(ctx)` results for the open menu's message so GPUI's
+/// per-frame rebuilds do not re-enter `QuickJS` while scrolling.
+static VISIBLE_CACHE: Mutex<Option<VisibleCache>> = Mutex::new(None);
+
+fn visible_top_level(actions: &[ActionMeta], message_id: u64, channel_id: u64) -> Vec<&ActionMeta> {
+   let generation = ACTIONS_GEN.load(Ordering::Acquire);
+   let cached_ids = VISIBLE_CACHE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .filter(|cached| {
+         cached.message == message_id
+            && cached.channel == channel_id
+            && cached.generation == generation
+            && cached.at.elapsed() < MENU_MESSAGE_FRESH
+      })
+      .map(|cached| cached.ids.clone());
+   if let Some(ids) = cached_ids {
+      return actions
+         .iter()
+         .filter(|action| action.parent.is_none() && ids.contains(&action.id))
+         .collect();
+   }
+
+   let dynamic: Vec<u64> = actions
+      .iter()
+      .filter(|action| action.parent.is_none() && action.has_visible)
+      .map(|action| action.id)
+      .collect();
+   let shown_dynamic = if dynamic.is_empty() {
+      Vec::new()
+   } else if let Some(engine) = phoenix_runtime::engine() {
+      crate::js::ui::check_actions_visible(&engine, &dynamic, message_id, channel_id)
+   } else {
+      dynamic
+   };
+
+   let visible: Vec<&ActionMeta> = actions
+      .iter()
+      .filter(|action| {
+         action.parent.is_none() && (!action.has_visible || shown_dynamic.contains(&action.id))
+      })
+      .collect();
+
+   let ids: Vec<u64> = visible.iter().map(|action| action.id).collect();
+   *VISIBLE_CACHE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner) = Some(VisibleCache {
+      message: message_id,
+      channel: channel_id,
+      generation,
+      at: std::time::Instant::now(),
+      ids,
+   });
+   visible
+}
+
+fn push_action_entries(
+   syms: &MenuSymbols,
+   vec: *mut RawMenuVec,
+   actions: &[ActionMeta],
+   visible: &[&ActionMeta],
+   message_id: u64,
+   channel_id: u64,
+) {
+   for action in visible {
+      let mut children = actions
+         .iter()
+         .filter(|child| child.parent == Some(action.id))
+         .peekable();
+      let items: Vec<RawMenuItem> = if children.peek().is_none() {
+         action_item(syms, action, message_id, channel_id)
+            .into_iter()
+            .collect()
+      } else if let Some(item) = syms.submenu.and_then(|submenu| {
+         submenu_item(
+            syms,
+            &submenu,
+            SubmenuKind::Action(action.id),
+            action,
+            message_id,
+            channel_id,
+         )
+      }) {
+         vec![item]
+      } else {
+         // Without one of Discord's submenus to copy, the children go flat.
+         children
+            .filter_map(|child| action_item(syms, child, message_id, channel_id))
+            .collect()
+      };
+      for mut item in items {
+         // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+         unsafe { (syms.vec_push)(vec, &raw mut item) };
+      }
+   }
+}
+
 fn append_plugin_actions(
    syms: &MenuSymbols,
    vec: *mut RawMenuVec,
@@ -515,18 +633,7 @@ fn append_plugin_actions(
       return;
    }
 
-   let visible: Vec<&ActionMeta> = actions
-      .iter()
-      .filter(|action| action.parent.is_none())
-      .filter(|action| {
-         if !action.has_visible {
-            return true;
-         }
-         phoenix_runtime::engine().is_none_or(|engine| {
-            crate::js::ui::check_action_visible(&engine, action.id, message_id, channel_id)
-         })
-      })
-      .collect();
+   let visible = visible_top_level(&actions, message_id, channel_id);
    if visible.is_empty() {
       return;
    }
@@ -541,31 +648,26 @@ fn append_plugin_actions(
       unsafe { (syms.vec_push)(vec, &raw mut sep) };
    }
 
-   for action in visible {
-      let mut children = actions
-         .iter()
-         .filter(|child| child.parent == Some(action.id))
-         .peekable();
-      let items: Vec<RawMenuItem> = if children.peek().is_none() {
-         action_item(syms, action, message_id, channel_id)
-            .into_iter()
-            .collect()
-      } else if let Some(item) = syms
-         .submenu
-         .and_then(|submenu| submenu_item(syms, &submenu, action, message_id, channel_id))
-      {
-         vec![item]
-      } else {
-         // Without one of Discord's submenus to copy, the children go flat.
-         children
-            .filter_map(|child| action_item(syms, child, message_id, channel_id))
-            .collect()
+   if let Some(submenu) = syms.submenu {
+      let root = ActionMeta {
+         id:          0,
+         label:       "Plugins".to_owned(),
+         icon:        None,
+         danger:      false,
+         priority:    0,
+         has_visible: false,
+         parent:      None,
       };
-      for mut item in items {
+      if let Some(mut item) =
+         submenu_item(syms, &submenu, SubmenuKind::Plugins, &root, message_id, channel_id)
+      {
          // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
          unsafe { (syms.vec_push)(vec, &raw mut item) };
+         return;
       }
    }
+
+   push_action_entries(syms, vec, &actions, &visible, message_id, channel_id);
 }
 
 /// Fills in the props, id, icon and danger color of `item`, whose variant
@@ -664,10 +766,11 @@ fn submenu(ix: &crate::located::LazyIndex<'_>) -> Option<SubmenuLayout> {
    Some(layout)
 }
 
-/// A native submenu whose builder lists `action`'s children when it opens.
+/// A native submenu whose builder populates `kind` when it opens.
 fn submenu_item(
    syms: &MenuSymbols,
    submenu: &SubmenuLayout,
+   kind: SubmenuKind,
    action: &ActionMeta,
    message: u64,
    channel: u64,
@@ -680,7 +783,7 @@ fn submenu_item(
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .insert(PendingSubmenu {
-         parent: action.id,
+         kind,
          message,
          channel,
       });
@@ -726,15 +829,30 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
       let actions: Vec<ActionMeta> = ACTIONS
          .read()
          .map_or_else(|_| Vec::new(), |guard| guard.clone());
-      for child in actions
-         .iter()
-         .filter(|child| child.parent == Some(pending.parent))
-      {
-         if let Some(mut item) = action_item(syms, child, pending.message, pending.channel) {
-            // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
-            // by Discord's own push.
-            unsafe { (syms.vec_push)(out, &raw mut item) };
-         }
+      match pending.kind {
+         SubmenuKind::Plugins => {
+            let visible = visible_top_level(&actions, pending.message, pending.channel);
+            push_action_entries(
+               syms,
+               out,
+               &actions,
+               &visible,
+               pending.message,
+               pending.channel,
+            );
+         },
+         SubmenuKind::Action(parent) => {
+            for child in actions
+               .iter()
+               .filter(|child| child.parent == Some(parent))
+            {
+               if let Some(mut item) = action_item(syms, child, pending.message, pending.channel) {
+                  // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
+                  // by Discord's own push.
+                  unsafe { (syms.vec_push)(out, &raw mut item) };
+               }
+            }
+         },
       }
    });
    out

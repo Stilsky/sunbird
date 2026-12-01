@@ -10,22 +10,29 @@ use std::{
    },
 };
 
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each field maps to a boolean key in launcher.conf"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LauncherConfig {
    /// The first-launch modal was answered or dismissed.
-   pub onboarded:   bool,
+   pub onboarded:     bool,
    /// The OS starts Sunbird's launcher at login.
-   pub auto_start:  bool,
+   pub auto_start:    bool,
    /// The launcher downloads a newer loader before each start.
-   pub auto_update: bool,
+   pub auto_update:   bool,
+   /// In-app Sunbird banners for plugin toasts and alerts are shown.
+   pub notifications: bool,
 }
 
 impl Default for LauncherConfig {
    fn default() -> Self {
       Self {
-         onboarded:   false,
-         auto_start:  true,
-         auto_update: true,
+         onboarded:     false,
+         auto_start:    true,
+         auto_update:   true,
+         notifications: true,
       }
    }
 }
@@ -48,6 +55,7 @@ impl LauncherConfig {
             "onboarded" => config.onboarded = value,
             "auto_start" => config.auto_start = value,
             "auto_update" => config.auto_update = value,
+            "notifications" => config.notifications = value,
             _ => {},
          }
       }
@@ -57,8 +65,8 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       format!(
-         "onboarded={}\nauto_start={}\nauto_update={}\n",
-         self.onboarded, self.auto_start, self.auto_update
+         "onboarded={}\nauto_start={}\nauto_update={}\nnotifications={}\n",
+         self.onboarded, self.auto_start, self.auto_update, self.notifications
       )
    }
 }
@@ -115,15 +123,21 @@ mod tests {
    fn missing_file_means_defaults() {
       assert_eq!(LauncherConfig::parse(""), LauncherConfig::default());
       let defaults = LauncherConfig::default();
-      assert!(!defaults.onboarded && defaults.auto_start && defaults.auto_update);
+      assert!(
+         !defaults.onboarded
+            && defaults.auto_start
+            && defaults.auto_update
+            && defaults.notifications
+      );
    }
 
    #[test]
    fn round_trips_and_skips_junk() {
       let config = LauncherConfig {
-         onboarded:   true,
-         auto_start:  false,
-         auto_update: false,
+         onboarded:     true,
+         auto_start:    false,
+         auto_update:   false,
+         notifications: false,
       };
       assert_eq!(LauncherConfig::parse(&config.render()), config);
       let parsed = LauncherConfig::parse(

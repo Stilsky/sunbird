@@ -141,6 +141,11 @@ const showUnder = (id: string, text: string) => {
   note.update?.(id);
 };
 
+const clearUnder = (id: string) => {
+  if (!notes.delete(id)) return;
+  note.update?.(id);
+};
+
 /// Translates `content` and shows the result under message `id`. With
 /// `quiet`, a message already in the target language is left as it is.
 const translateMessage = async (id: string, content: string, quiet: boolean) => {
@@ -148,7 +153,7 @@ const translateMessage = async (id: string, content: string, quiet: boolean) => 
   const target = settings.target.trim() || "en";
   const translation = await translators[settings.service](content.trim(), target);
   if (baseLanguage(translation.from) === baseLanguage(target) || translation.text.trim() === content.trim()) {
-    if (!quiet) showUnder(id, `Already in ${await languageName(baseLanguage(target))}`);
+    if (!quiet) phoenix.ui.toast(`Already in ${await languageName(baseLanguage(target))}`);
     return;
   }
   showUnder(id, `${translation.text} (${translation.label})`);
@@ -166,12 +171,21 @@ phoenix.on(gateway.messageCreate, async (message) => {
 
 phoenix.ui.addMessageAction({
   label: "Translate",
-  visible: (ctx) => !!ctx.message?.content?.trim(),
+  visible: (ctx) => !!ctx.message?.content?.trim() && !notes.has(ctx.message.id),
   onPress(ctx) {
     const message = ctx.message;
     if (!message) return;
     translateMessage(message.id, message.content ?? "", false).catch((err) => {
-      showUnder(message.id, `Translation failed: ${err instanceof Error ? err.message : err}`);
+      phoenix.ui.toast(`Translation failed: ${err instanceof Error ? err.message : err}`);
     });
+  },
+});
+
+phoenix.ui.addMessageAction({
+  label: "Hide Translation",
+  visible: (ctx) => !!ctx.message && notes.has(ctx.message.id),
+  onPress(ctx) {
+    if (!ctx.message) return;
+    clearUnder(ctx.message.id);
   },
 });

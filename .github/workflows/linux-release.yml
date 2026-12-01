@@ -1,0 +1,76 @@
+name: Linux Build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Build Linux loader
+        run: cargo +stable build --locked --release -p phoenix-loader
+
+      - name: Bundle plugins
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run plugin bundler
+        run: |
+          npm install --no-save --no-package-lock esbuild@0.25.12
+          ESBUILD=node_modules/.bin/esbuild node web/tools/bundle-plugins.ts
+
+      - name: Package Linux bundle
+        run: |
+          mkdir -p bundle/plugins
+          cp target/release/libphoenix.so bundle/libphoenix-linux-x86_64.so
+          cp web/plugins/*.js bundle/plugins/
+          cp scripts/sunbird-linux.sh bundle/sunbird-linux.sh
+          cat > bundle/install.sh <<'EOF'
+          #!/bin/sh
+          set -eu
+          dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          home="${XDG_DATA_HOME:-$HOME/.local/share}/sunbird"
+          if [ ! -f "$home/sunbird" ]; then
+            echo "Installing Sunbird launcher first..."
+            sh "$dir/sunbird-linux.sh" "$@"
+          fi
+          mkdir -p "$home/plugins"
+          cp -f "$dir/libphoenix-linux-x86_64.so" "$home/libphoenix-linux-x86_64.so"
+          cp -f "$dir/plugins/"*.js "$home/plugins/"
+          conf="$home/launcher.conf"
+          if [ -f "$conf" ]; then
+            grep -v '^auto_update=' "$conf" > "$conf.tmp" || true
+            mv "$conf.tmp" "$conf"
+          fi
+          printf 'auto_update=false\n' >> "$conf"
+          echo "Installed custom Sunbird loader and $(ls "$dir/plugins/"*.js | wc -l) plugins into $home."
+          echo "Auto-update was disabled in $conf so upstream does not overwrite your custom build."
+          EOF
+          chmod +x bundle/install.sh bundle/sunbird-linux.sh
+          tar czf sunbird-linux-x86_64.tar.gz -C bundle .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunbird-linux-x86_64
+          path: sunbird-linux-x86_64.tar.gz
+
+      - name: Publish latest Linux release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create linux-latest sunbird-linux-x86_64.tar.gz \
+            --title "Sunbird Custom Linux Build" \
+            --notes "Custom Linux x86_64 loader + bundled plugins. Extract and run ./install.sh." \
+            --clobber || \
+          gh release upload linux-latest sunbird-linux-x86_64.tar.gz --clobber

@@ -370,16 +370,43 @@ pub mod buttons {
       })
    }
 
+   /// `cell` inside a Mana `Clickable` labeled `label`, showing `label` as a
+   /// native hover tooltip above `cell` (or `cell` unwrapped when `Clickable`
+   /// did not locate).
+   pub fn tooltip_wrap(cell: RawDiv, id: &str, label: &str) -> RawAnyElement {
+      if let Some(found) = CLICKABLE.get() {
+         return tooltipped_labeled(cell, id, label, found);
+      }
+      let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
+      write_any(cell, out.as_mut_ptr());
+      // SAFETY: `write_any` initialized `out`.
+      unsafe { out.assume_init() }
+   }
+
    /// `cell` inside a Mana `Clickable` labeled `button.label`, which shows the
    /// label as its tooltip above the button.
    fn tooltipped(cell: RawDiv, button: &Button, found: &clickable::Clickable) -> RawAnyElement {
+      tooltipped_labeled(
+         cell,
+         &format!("sunbird-composer-{}", button.id),
+         &button.label,
+         found,
+      )
+   }
+
+   fn tooltipped_labeled(
+      cell: RawDiv,
+      id: &str,
+      label_text: &str,
+      found: &clickable::Clickable,
+   ) -> RawAnyElement {
       type NewFn =
          unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
       type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       write_any(cell, inner.as_mut_ptr());
-      let id = gpui::intern_str(&format!("sunbird-composer-{}", button.id));
-      let mut label = gpui::SharedString::from_str(&button.label);
+      let id = gpui::intern_str(id);
+      let mut label = gpui::SharedString::from_str(label_text);
       let mut built = gpui::Scratch::<CLICKABLE_CAP>::zeroed();
       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       // SAFETY: `found` was located and checked at install: `new` builds a

@@ -30,6 +30,7 @@ use std::{
       OnceLock,
       atomic::{
          AtomicBool,
+         AtomicU8,
          AtomicU16,
          AtomicUsize,
          Ordering,
@@ -164,15 +165,43 @@ type RowFn = unsafe extern "C" fn(
    closure: *const u8,
 ) -> *mut u8;
 
-/// What Sunbird's row is built from.
+/// What Sunbird's and Plugins' sidebar rows are built from.
 struct Rows {
-   row:          RowFn,
-   click_vtable: usize,
-   click_offset: usize,
-   icon:         u16,
+   row:           RowFn,
+   click_vtable:  usize,
+   click_offset:  usize,
+   icon_offset:   Option<usize>,
+   icon:          u16,
+   bell:          u16,
+   puzzle:        u16,
    /// Sunbird's click with the layout of Log Out's closure, so Discord frees
    /// the box Log Out's constructor makes.
-   click:        RcFnVtbl,
+   click_sunbird: RcFnVtbl,
+   /// Plugins' click with the same closure layout.
+   click_plugins: RcFnVtbl,
+}
+
+/// Which custom settings page is open, if any.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ActivePage {
+   None    = 0,
+   Sunbird = 1,
+   Plugins = 2,
+}
+
+impl ActivePage {
+   fn load() -> Self {
+      match ACTIVE_PAGE.load(Ordering::Acquire) {
+         1 => Self::Sunbird,
+         2 => Self::Plugins,
+         _ => Self::None,
+      }
+   }
+
+   fn store(self) {
+      ACTIVE_PAGE.store(self as u8, Ordering::Release);
+   }
 }
 
 /// How Sunbird reaches its page on this build.
@@ -185,8 +214,8 @@ enum Mode {
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
-/// Whether the Sunbird entry was clicked since the last page change.
-static OPEN: AtomicBool = AtomicBool::new(false);
+/// Which custom sidebar entry was clicked since the last page change.
+static ACTIVE_PAGE: AtomicU8 = AtomicU8::new(0);
 static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<RenderFn> = OnceLock::new();
@@ -207,10 +236,10 @@ pub fn hooked() -> bool {
    ORIG_SECTION.get().is_some()
 }
 
-/// Shows page 24, hooks `host::section`, and adds the Sunbird entry, or takes
-/// page 24 over where the entry can't be added.
+/// Hooks `host::section` and adds the Sunbird and Plugins entries, or falls
+/// back to unhiding and taking over page 24 where custom entries can't be
+/// added.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   patch_page_visibility(image, ix);
    if !gpui::locate(image, ix) {
       return;
    }
@@ -222,8 +251,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    if install_entry(image, ix, page_offset) {
       let _ = MODE.set(Mode::Entry);
-      log::info!("desktop settings: Sunbird has its own entry, page {PHOENIX_PAGE} stays Phoenix");
+      log::info!("desktop settings: Sunbird and Plugins have their own entries");
    } else {
+      patch_page_visibility(image, ix);
       relabel(image, ix);
    }
 }
@@ -367,17 +397,29 @@ fn install_entry(
    let _ = ROWS.set(Rows {
       // SAFETY: the constructor the locator decoded, called with its out
       // pointer first as `RowFn` has it.
-      row:          unsafe { std::mem::transmute::<usize, RowFn>(row) },
-      click_vtable: rows.click_vtable,
-      click_offset: rows.click_offset,
-      icon:         rows.gear,
-      click:        RcFnVtbl {
+      row:           unsafe { std::mem::transmute::<usize, RowFn>(row) },
+      click_vtable:  rows.click_vtable,
+      click_offset:  rows.click_offset,
+      icon_offset:   rows.icon_offset,
+      icon:          rows.gear,
+      bell:          rows.bell,
+      puzzle:        rows.puzzle,
+      click_sunbird: RcFnVtbl {
          drop_in_place: ptr::null(),
          size,
          align,
-         call_once: entry_clicked as *const c_void,
-         call_mut: entry_clicked as *const c_void,
-         call: entry_clicked as *const c_void,
+         call_once: sunbird_clicked as *const c_void,
+         call_mut: sunbird_clicked as *const c_void,
+         call: sunbird_clicked as *const c_void,
+         extra: ptr::null(),
+      },
+      click_plugins: RcFnVtbl {
+         drop_in_place: ptr::null(),
+         size,
+         align,
+         call_once: plugins_clicked as *const c_void,
+         call_mut: plugins_clicked as *const c_void,
+         call: plugins_clicked as *const c_void,
          extra: ptr::null(),
       },
    });
@@ -484,22 +526,21 @@ fn hook_header(
    Some(name)
 }
 
-/// Sunbird's name, as Discord's own page names are built.
-fn sunbird_title(sret: *mut c_void, title: &Title) -> *mut c_void {
-   const KEY: &str = "SUNBIRD";
-   const NAME: &str = "Sunbird";
-   /// No translation has it, so translate falls back to [`NAME`].
-   const HASH: u64 = 0x5355_4E42_4952_4400;
-
+/// Custom page name, as Discord's own page names are built.
+fn custom_title(sret: *mut c_void, title: &Title, page: ActivePage) -> *mut c_void {
+   let (key, name, hash): (&str, &str, u64) = match page {
+      ActivePage::Plugins => ("SUNBIRD_PLUGINS", "Plugins", 0x5355_4E42_504C_5547),
+      ActivePage::Sunbird | ActivePage::None => ("SUNBIRD", "Sunbird", 0x5355_4E42_4952_4400),
+   };
    let default = Untranslated {
-      text: NAME.as_ptr(),
-      len:  NAME.len(),
+      text: name.as_ptr(),
+      len:  name.len(),
       one:  1,
       zero: 0,
    };
    // SAFETY: `sret` is the caller's slot for a page's name, which translate
    // fills with the same type; the key and default are static.
-   unsafe { (title.translate)(sret, KEY.as_ptr(), KEY.len(), HASH, &raw const default) }
+   unsafe { (title.translate)(sret, key.as_ptr(), key.len(), hash, &raw const default) }
 }
 
 /// The header's call of the page-name function for its title.
@@ -507,20 +548,22 @@ unsafe extern "C" fn title_call_detour(sret: *mut c_void, page: u8) -> *mut c_vo
    let Some(title) = TITLE.get() else {
       return sret;
    };
-   if OPEN.load(Ordering::Acquire) {
-      return sunbird_title(sret, title);
+   let active = ActivePage::load();
+   if active != ActivePage::None {
+      return custom_title(sret, title, active);
    }
    // SAFETY: forwards the arguments to the page-name function.
    unsafe { (title.name)(sret, page) }
 }
 
-/// Sunbird for the page the header names, its parent left alone.
+/// Custom name for the page the header names, its parent left alone.
 unsafe extern "C" fn name_detour(sret: *mut c_void, page: u8) -> *mut c_void {
    let Some(title) = TITLE.get() else {
       return sret;
    };
-   if u16::from(page) == TITLE_PAGE.load(Ordering::Acquire) {
-      return sunbird_title(sret, title);
+   let active = ActivePage::load();
+   if active != ActivePage::None && u16::from(page) == TITLE_PAGE.load(Ordering::Acquire) {
+      return custom_title(sret, title, active);
    }
    // SAFETY: forwards the arguments to the original function.
    unsafe { (title.name)(sret, page) }
@@ -535,7 +578,7 @@ unsafe extern "C" fn header_detour(
    let Some(orig) = ORIG_HEADER.get().copied() else {
       return sret;
    };
-   if OPEN.load(Ordering::Acquire) && !state.is_null() {
+   if ActivePage::load() != ActivePage::None && !state.is_null() {
       // SAFETY: `state` is Discord's live settings state, which holds the
       // active page byte at the offset `host::section` reads it at.
       let page = unsafe { *state.cast::<u8>().add(PAGE_OFFSET.load(Ordering::Acquire)) };
@@ -637,7 +680,8 @@ fn hook_selected(
    orig.is_some_and(|orig| ORIG_SELECTED.set(orig).is_ok())
 }
 
-/// The sidebar render, marked for [`selected_detour`] while Sunbird is open.
+/// The sidebar render, marked for [`selected_detour`] while Sunbird or Plugins
+/// is open.
 unsafe extern "C" fn sidebar_detour(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
@@ -649,7 +693,7 @@ unsafe extern "C" fn sidebar_detour(
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
-   let open = OPEN.load(Ordering::Acquire);
+   let open = ActivePage::load() != ActivePage::None;
    if let Some(call) = SELECTED_CALL.get() {
       call.show(open);
    }
@@ -660,9 +704,9 @@ unsafe extern "C" fn sidebar_detour(
    out
 }
 
-/// No page while the sidebar renders with Sunbird open, so only Sunbird's
-/// row is selected. Its other caller indexes with the page, so it always gets
-/// the real one.
+/// No page while the sidebar renders with Sunbird or Plugins open, so only the
+/// active custom row is selected. Its other caller indexes with the page, so it
+/// always gets the real one.
 unsafe extern "C" fn selected_detour(page: u8) -> u8 {
    if UNSELECT.load(Ordering::Acquire) {
       return NO_PAGE;
@@ -675,7 +719,7 @@ unsafe extern "C" fn selected_detour(page: u8) -> u8 {
 }
 
 unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) -> usize {
-   OPEN.store(false, Ordering::Release);
+   ActivePage::None.store();
    let Some(orig) = ORIG_PAGE_CHANGED.get().copied() else {
       return 0;
    };
@@ -683,62 +727,130 @@ unsafe extern "C" fn page_changed_detour(state: *mut c_void, cx: *mut c_void) ->
    unsafe { orig(state, cx) }
 }
 
-/// Pushes Sunbird's row right before Log Out's, so it sits under the last
-/// page, Phoenix.
+/// Pushes Plugins right after Notifications, and Sunbird right before Log Out.
 unsafe extern "C" fn push_detour(list: *mut c_void, entry: *mut u8) {
    let Some(orig) = ORIG_PUSH.get().copied() else {
       return;
    };
-   if let Some(rows) = ROWS.get()
-      // SAFETY: every entry is the push's size, which holds the click slot.
-      && unsafe { entry.add(rows.click_offset).cast::<usize>().read_unaligned() }
-         == rows.click_vtable
-   {
-      let _ = std::panic::catch_unwind(|| push_sunbird(orig, list, rows));
+   let mut after_notifications = false;
+   if let Some(rows) = ROWS.get() {
+      // SAFETY: every entry is the push's size, which holds the click slot and
+      // (when decoded) the enum tag at 0 and Mana icon at `icon_offset`.
+      let is_logout = unsafe { entry.add(rows.click_offset).cast::<usize>().read_unaligned() }
+         == rows.click_vtable;
+      if is_logout {
+         let _ = std::panic::catch_unwind(|| {
+            if rows.icon_offset.is_none() {
+               push_custom_row(
+                  orig,
+                  list,
+                  rows,
+                  "sunbird-plugins",
+                  "Plugins",
+                  rows.puzzle,
+                  ActivePage::Plugins,
+                  &raw const rows.click_plugins,
+               );
+            }
+            push_custom_row(
+               orig,
+               list,
+               rows,
+               "sunbird-settings",
+               "Sunbird",
+               rows.icon,
+               ActivePage::Sunbird,
+               &raw const rows.click_sunbird,
+            );
+         });
+      } else if let Some(icon_offset) = rows.icon_offset {
+         // SAFETY: `icon_offset + 2 <= entry_size` was verified by the locator.
+         let tag = unsafe { entry.cast::<u32>().read_unaligned() };
+         let icon = unsafe { entry.add(icon_offset).cast::<u16>().read_unaligned() };
+         after_notifications = tag == 0 && icon == rows.bell;
+      }
    }
    // SAFETY: forwards both arguments verbatim to the original push.
    unsafe { orig(list, entry) };
+   if after_notifications && let Some(rows) = ROWS.get() {
+      let _ = std::panic::catch_unwind(|| {
+         push_custom_row(
+            orig,
+            list,
+            rows,
+            "sunbird-plugins",
+            "Plugins",
+            rows.puzzle,
+            ActivePage::Plugins,
+            &raw const rows.click_plugins,
+         );
+      });
+   }
 }
 
-/// Builds Sunbird's row with Log Out's constructor, then swaps in its click.
-fn push_sunbird(push: PushFn, list: *mut c_void, rows: &Rows) {
-   const ID: &str = "sunbird-settings";
+/// Builds a custom sidebar row with Log Out's constructor, then swaps in its
+/// click vtable.
+#[expect(
+   clippy::too_many_arguments,
+   reason = "matches the native sidebar row constructor inputs"
+)]
+fn push_custom_row(
+   push: PushFn,
+   list: *mut c_void,
+   rows: &Rows,
+   id: &'static str,
+   label_text: &'static str,
+   icon: u16,
+   page: ActivePage,
+   click: *const RcFnVtbl,
+) {
    let mut entry = [0u64; MAX_ENTRY / 8];
    let closure = [0u64; MAX_CLOSURE / 8];
-   let label = SharedString::from_static("Sunbird");
-   let open = OPEN.load(Ordering::Acquire);
+   let label = SharedString::from_static(label_text);
+   let selected = ActivePage::load() == page;
    // SAFETY: the constructor fills the entry (at most `MAX_ENTRY` bytes) and
    // moves in the static label and the closure's `size` zero bytes, boxed with
-   // Log Out's layout. Sunbird's vtable keeps that layout and drops nothing,
-   // so Discord frees the box as usual, and the push moves the entry in.
+   // Log Out's layout. Our vtable keeps that layout and drops nothing, so
+   // Discord frees the box as usual, and the push moves the entry in.
    unsafe {
       let entry = entry.as_mut_ptr().cast::<u8>();
       (rows.row)(
          entry,
-         ID.as_ptr(),
-         ID.len(),
+         id.as_ptr(),
+         id.len(),
          &raw const label,
-         rows.icon,
-         open,
+         icon,
+         selected,
          false,
          closure.as_ptr().cast(),
       );
       entry
          .add(rows.click_offset)
          .cast::<*const RcFnVtbl>()
-         .write_unaligned(&raw const rows.click);
+         .write_unaligned(click);
       push(list, entry);
    }
 }
 
 /// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.
-unsafe extern "C" fn entry_clicked(
+unsafe extern "C" fn sunbird_clicked(
    _self: *const u64,
    _event: *const c_void,
    _window: *mut c_void,
    _app: *mut c_void,
 ) {
-   OPEN.store(true, Ordering::Release);
+   ActivePage::Sunbird.store();
+   crate::modal::force_redraw();
+}
+
+/// The Plugins row's click, in the shape of [`gpui`]'s button callbacks.
+unsafe extern "C" fn plugins_clicked(
+   _self: *const u64,
+   _event: *const c_void,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   ActivePage::Plugins.store();
    crate::modal::force_redraw();
 }
 
@@ -765,17 +877,26 @@ unsafe extern "C" fn section_detour(
       // SAFETY: `host_state` is Discord's live `&mut HostState` for this render
       // call.
       let page = unsafe { *host_state.cast::<u8>().add(offset) };
-      let show = match MODE.get().copied() {
-         Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
-         Some(Mode::TakeOver) => page == PHOENIX_PAGE,
-         None => false,
+      let rendered = match MODE.get().copied() {
+         Some(Mode::Entry) => match ActivePage::load() {
+            ActivePage::Sunbird => std::panic::catch_unwind(|| {
+               gpui::render_sunbird_page(sret, window, app, false)
+            })
+            .unwrap_or(false),
+            ActivePage::Plugins => {
+               std::panic::catch_unwind(|| gpui::render_plugins_page(sret, window, app))
+                  .unwrap_or(false)
+            },
+            ActivePage::None => false,
+         },
+         Some(Mode::TakeOver) if page == PHOENIX_PAGE => std::panic::catch_unwind(|| {
+            gpui::render_sunbird_page(sret, window, app, true)
+         })
+         .unwrap_or(false),
+         Some(Mode::TakeOver) | None => false,
       };
-      if show {
-         let rendered = std::panic::catch_unwind(|| gpui::render_sunbird_page(sret, window, app))
-            .unwrap_or(false);
-         if rendered {
-            return sret;
-         }
+      if rendered {
+         return sret;
       }
    }
    let Some(orig) = ORIG_SECTION.get().copied() else {

@@ -160,11 +160,15 @@ const render = (place?: Place) => ({ userId }: { userId: string }) => {
   return {
     text: devices(p).map((d) => PLATFORMS[d].emoji).join(" "),
     color: STATUS[p.status].color,
-    icons: devices(p).map((d) => ({
-      svg: svg(d, place),
-      color: STATUS[p.platforms[d]!].color,
-      uri: asset(d, p.platforms[d]!),
-    })),
+    icons: devices(p).map((d) => {
+      const st = p.platforms[d]!;
+      return {
+        svg: svg(d, place),
+        color: STATUS[st].color,
+        uri: asset(d, st),
+        tooltip: PLATFORMS[d].label,
+      };
+    }),
   };
 };
 

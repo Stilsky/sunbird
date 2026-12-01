@@ -360,6 +360,10 @@ enum ActiveModal {
    },
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
+   Image {
+      url:    String,
+      rc_img: usize,
+   },
 }
 
 /// The active modal copied out of the state lock for one render pass. A choose
@@ -368,6 +372,10 @@ enum Snapshot {
    Page(PageModalSpec),
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
+   Image {
+      url:    String,
+      rc_img: usize,
+   },
 }
 
 // ---------------------------------------------------------------------------
@@ -797,6 +805,10 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
             status:       inst.status.clone(),
             under:        None,
          })
+      },
+      ActiveModal::Image { url, rc_img } => Snapshot::Image {
+         url:    url.clone(),
+         rc_img: *rc_img,
       },
    }
 }
@@ -1790,16 +1802,31 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
    }
 }
 
+/// Opens an in-app image lightbox for `url` backed by a live `Rc<ImgData>`.
+pub fn open_image(url: String, rc_img: usize) {
+   resolve_pending_choice();
+   set_active(ActiveModal::Image { url, rc_img });
+}
+
+/// Closes an open modal cleanly.
 fn close_active() {
    resolve_pending_choice();
    let mut guard = active_modal();
-   if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
-      && let Some(on_close) = take_on_close(*id)
-   {
-      std::thread::spawn(move || on_close());
-   }
+   let released_img = match guard.active.as_ref() {
+      Some(ActiveModal::Page { id, .. }) => {
+         if let Some(on_close) = take_on_close(*id) {
+            std::thread::spawn(move || on_close());
+         }
+         0
+      },
+      Some(ActiveModal::Image { rc_img, .. }) => *rc_img,
+      _ => 0,
+   };
    let changed = guard.close(Instant::now());
    drop(guard);
+   if released_img != 0 {
+      crate::view_icons::release_img_ref(released_img);
+   }
    if changed {
       force_redraw();
    }
@@ -3242,6 +3269,53 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             footer.push(close_btn);
          }
          (spec.title, None, 3, body, footer)
+      },
+      Snapshot::Image { url, rc_img } => {
+         let mut body = gpui::raw_div();
+         if let Some(ref mut container) = body {
+            gpui::style_div(container, |s| {
+               s.length(s.at.size[0], W_FULL);
+               s.length(s.at.size[1], gpui_px(360.0));
+               s.lengths(&s.at.corner_radii, gpui_px(8.0));
+            });
+            if let Some(mut img_any) = crate::view_icons::build_img_element(rc_img) {
+               let _ = gpui::push_any(container, &mut img_any);
+            }
+         }
+         let mut footer = Vec::new();
+         let open_url = url.clone();
+         if let Some(btn) = make_modal_button(
+            "sunbird-image-open",
+            "Open Original",
+            BtnVariant::Primary,
+            BtnSize::Medium,
+            ModalAction::PageButton(Arc::new(move || {
+               let _ = phoenix_ui_desktop::open_url(&open_url);
+            })),
+         ) {
+            footer.push(btn);
+         }
+         if let Some(btn) = make_modal_button(
+            "sunbird-image-copy",
+            "Copy URL",
+            BtnVariant::Secondary,
+            BtnSize::Medium,
+            ModalAction::PageButton(Arc::new(move || {
+               let _ = phoenix_ui_desktop::copy(&url);
+            })),
+         ) {
+            footer.push(btn);
+         }
+         if let Some(btn) = make_modal_button(
+            "sunbird-image-close",
+            "Close",
+            BtnVariant::Secondary,
+            BtnSize::Medium,
+            ModalAction::Close,
+         ) {
+            footer.push(btn);
+         }
+         ("Profile Banner".to_owned(), None, 3, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
          let mut body = gpui::v_stack(10.0);

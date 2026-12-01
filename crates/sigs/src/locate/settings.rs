@@ -230,8 +230,15 @@ pub struct SidebarRows {
    /// Log Out's click vtable, stored at `click_offset` after the box.
    pub click_vtable:  usize,
    pub click_offset:  usize,
+   /// Offset of the row's Mana icon (`u16`) inside `Entry`, when `row` has one
+   /// unambiguous 2-byte store.
+   pub icon_offset:   Option<usize>,
    /// Mana's gear icon, Sunbird's.
    pub gear:          u16,
+   /// Mana's bell icon, Notifications'.
+   pub bell:          u16,
+   /// Mana's puzzle piece icon, Plugins'.
+   pub puzzle:        u16,
 }
 
 #[expect(
@@ -336,6 +343,20 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
          })
       })
       .collect::<Vec<_>>();
+   let icon_stores: Vec<usize> = row_steps
+      .iter()
+      .filter_map(|step| {
+         let (_, offset, 2) = step.op.stored_reg()? else {
+            return None;
+         };
+         let offset = usize::try_from(offset).ok()?;
+         (offset + 2 <= entry_size).then_some(offset)
+      })
+      .collect();
+   let icon_offset = match icon_stores.as_slice() {
+      [offset] => Some(*offset),
+      _ => None,
+   };
    let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
    Ok(SidebarRows {
       sidebar: sidebar.start,
@@ -347,7 +368,10 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
       row,
       click_vtable,
       click_offset,
+      icon_offset,
       gear: mana_icon(ix, "Settings")?,
+      bell: mana_icon(ix, "Bell")?,
+      puzzle: mana_icon(ix, "PuzzlePiece")?,
    })
 }
 

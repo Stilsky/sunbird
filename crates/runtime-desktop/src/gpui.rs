@@ -402,6 +402,7 @@ enum Action {
    ToggleStaff,
    ToggleAutoStart,
    ToggleAutoUpdate,
+   ToggleNotifications,
    ReloadAll,
    OpenDevTools,
    JoinServer,
@@ -453,14 +454,16 @@ unsafe fn switch_callback(
       };
       match action {
          Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
-         Action::ToggleAutoStart | Action::ToggleAutoUpdate => {
-            let config = crate::config::update(|config| {
-               if matches!(action, Action::ToggleAutoStart) {
-                  config.auto_start = on;
-               } else {
-                  config.auto_update = on;
-               }
+         Action::ToggleAutoStart | Action::ToggleAutoUpdate | Action::ToggleNotifications => {
+            let config = crate::config::update(|config| match action {
+               Action::ToggleAutoStart => config.auto_start = on,
+               Action::ToggleAutoUpdate => config.auto_update = on,
+               Action::ToggleNotifications => config.notifications = on,
+               _ => {},
             });
+            if matches!(action, Action::ToggleNotifications) && !on {
+               crate::notices::clear();
+            }
             // The login entry is the registry or a file, so it is written off
             // Discord's UI thread.
             std::thread::spawn(move || crate::config::save_or_report(config));
@@ -1149,6 +1152,23 @@ pub fn raw_div() -> Option<RawDiv> {
 pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
    if let Some(sym) = SYMBOLS.get() {
       Builder { sym }.style_div(div, f);
+   }
+}
+
+/// Applies `f` to a raw `StyleRefinement` pointer (such as the leading field
+/// of GPUI's `Img` element).
+///
+/// # Safety
+///
+/// `ptr` must point to a live `StyleRefinement` of at least `StyleOffsets::bytes`
+/// bytes.
+pub unsafe fn style_raw(ptr: *mut u8, f: impl FnOnce(&Style)) {
+   if let Some(sym) = SYMBOLS.get() {
+      let style = Style {
+         ptr,
+         at: &sym.layout.style,
+      };
+      f(&style);
    }
 }
 
@@ -1866,9 +1886,105 @@ impl DesktopCompat {
    }
 }
 
-/// Draws the Sunbird page into `sret`. `window` and `app` are the settings
-/// section's, which the search box's `TextInput` is built with.
+/// Draws the Sunbird page (General & Updates) into `sret`, or all tabs when
+/// `combined` is set (for fallback builds without separate sidebar rows).
 pub fn render_sunbird_page(
+   sret: *mut RawAnyElement,
+   window: *mut c_void,
+   app: *mut c_void,
+   combined: bool,
+) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   let b = Builder { sym };
+
+   ACTIONS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear();
+
+   let ui = UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone();
+
+   let plugins = phoenix_runtime::plugins();
+   let enabled_count = plugins.iter().filter(|p| p.state.is_on()).count();
+
+   let mut root = b.v_stack(16.0);
+
+   // 1. Header
+   let summary = format!(
+      "v{} · {enabled_count}/{} plugins active · {} for DevTools",
+      update::VERSION,
+      plugins.len(),
+      phoenix_ui_desktop::DEVTOOLS_SHORTCUT,
+   );
+   root = b.push_div(root, b.text_block("Sunbird", &summary));
+
+   if combined {
+      let variant_for = |t: Tab| {
+         if ui.tab == t {
+            BtnVariant::Primary
+         } else {
+            BtnVariant::Secondary
+         }
+      };
+      let mut tab_bar = b.h_row(8.0, false);
+      tab_bar = b.push_button(
+         tab_bar,
+         "sunbird-tab-general",
+         "General & Updates",
+         variant_for(Tab::General),
+         BtnSize::Small,
+         Action::SetTab(Tab::General),
+      );
+      tab_bar = b.push_button(
+         tab_bar,
+         "sunbird-tab-plugins",
+         &format!("Plugins ({})", plugins.len()),
+         variant_for(Tab::Plugins),
+         BtnSize::Small,
+         Action::SetTab(Tab::Plugins),
+      );
+      tab_bar = b.push_button(
+         tab_bar,
+         "sunbird-tab-catalog",
+         "Plugin Catalog",
+         variant_for(Tab::Catalog),
+         BtnSize::Small,
+         Action::SetTab(Tab::Catalog),
+      );
+      root = b.push_div(root, tab_bar);
+      root = b.push_div(root, b.divider());
+
+      match ui.tab {
+         Tab::Plugins => {
+            let search = crate::modal::search_field(app, window);
+            root = render_plugins_tab(&b, root, &plugins, &ui, search);
+         },
+         Tab::Catalog => {
+            let search = crate::modal::search_field(app, window);
+            let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
+            root = render_catalog_tab(&b, root, &installed, &ui, search);
+         },
+         Tab::General => {
+            root = render_general_tab(&b, root);
+         },
+      }
+   } else {
+      root = b.push_div(root, b.divider());
+      root = render_general_tab(&b, root);
+   }
+
+   b.write_any(root, sret);
+   true
+}
+
+/// Draws the standalone Plugins settings page (Installed + Plugin Catalog) into
+/// `sret`.
+pub fn render_plugins_page(
    sret: *mut RawAnyElement,
    window: *mut c_void,
    app: *mut c_void,
@@ -1893,31 +2009,22 @@ pub fn render_sunbird_page(
 
    let mut root = b.v_stack(16.0);
 
-   // 1. Header + Category Tab Bar
-   let summary = format!(
-      "v{} · {enabled_count}/{} plugins active · {} for DevTools",
-      update::VERSION,
-      plugins.len(),
-      phoenix_ui_desktop::DEVTOOLS_SHORTCUT,
-   );
-   root = b.push_div(root, b.text_block("Sunbird", &summary));
+   let summary = format!("{enabled_count}/{} plugins active", plugins.len());
+   root = b.push_div(root, b.text_block("Plugins", &summary));
 
+   let active_tab = if ui.tab == Tab::Catalog {
+      Tab::Catalog
+   } else {
+      Tab::Plugins
+   };
    let variant_for = |t: Tab| {
-      if ui.tab == t {
+      if active_tab == t {
          BtnVariant::Primary
       } else {
          BtnVariant::Secondary
       }
    };
    let mut tab_bar = b.h_row(8.0, false);
-   tab_bar = b.push_button(
-      tab_bar,
-      "sunbird-tab-general",
-      "General & Updates",
-      variant_for(Tab::General),
-      BtnSize::Small,
-      Action::SetTab(Tab::General),
-   );
    tab_bar = b.push_button(
       tab_bar,
       "sunbird-tab-plugins",
@@ -1937,19 +2044,14 @@ pub fn render_sunbird_page(
    root = b.push_div(root, tab_bar);
    root = b.push_div(root, b.divider());
 
-   // 2. Active Category Content
-   match ui.tab {
-      Tab::Plugins => {
-         let search = crate::modal::search_field(app, window);
-         root = render_plugins_tab(&b, root, &plugins, &ui, search);
-      },
+   let search = crate::modal::search_field(app, window);
+   match active_tab {
       Tab::Catalog => {
-         let search = crate::modal::search_field(app, window);
          let installed: HashSet<String> = plugins.iter().map(|p| p.name.clone()).collect();
          root = render_catalog_tab(&b, root, &installed, &ui, search);
       },
-      Tab::General => {
-         root = render_general_tab(&b, root);
+      Tab::Plugins | Tab::General => {
+         root = render_plugins_tab(&b, root, &plugins, &ui, search);
       },
    }
 
@@ -2650,6 +2752,10 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
    }
 }
 
+#[expect(
+   clippy::too_many_lines,
+   reason = "flat GPUI card layout for the General settings tab"
+)]
 fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    // Card 1: Discord & Developer controls
    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
@@ -2716,6 +2822,17 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
          Some("Download the newest Sunbird loader each time the launcher starts Discord."),
          config.auto_update,
          Action::ToggleAutoUpdate,
+      ),
+   );
+   start_card = b.push_div(start_card, b.divider());
+   start_card = b.push_div(
+      start_card,
+      b.switch_row(
+         "sunbird-notifications",
+         "Show Sunbird notifications",
+         Some("Display in-app banners for plugin toasts and alerts."),
+         config.notifications,
+         Action::ToggleNotifications,
       ),
    );
    let failed = crate::health::snapshot().feature_failures();

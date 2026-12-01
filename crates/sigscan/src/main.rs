@@ -505,16 +505,63 @@ fn check(
                      .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
                      .collect::<Vec<_>>()
                      .join(", ");
+                  let time_sites = header
+                     .time_sites
+                     .iter()
+                     .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
+                     .collect::<Vec<_>>()
+                     .join(", ");
                   format!(
-                     "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} \
-                      (color +{:#x})",
+                     "name calls {sites}; time calls {time_sites}; child_node {}, svg_new {}, \
+                      push_svg {}, leaf {:#x} (color +{:#x}); node_new {}, ss_new {}, push_child \
+                      {} (impl {}, tag {}), color {:?}, typo {:?}, ml {:?}, wrap {:?}",
                      at(header.child_node),
                      at(header.svg.new),
                      at(header.svg.push),
                      header.svg.size,
-                     header.svg.color
+                     header.svg.color,
+                     at(header.text.new),
+                     at(header.text.shared_str_new),
+                     at(header.text.push_child),
+                     at(header.text.push_impl),
+                     header.text.text_tag,
+                     header.text.text_color.map(&at),
+                     header.text.typography.map(|(f, v)| (at(f), v)),
+                     header.text.margin_left.map(&at),
+                     header.text.node_wrap.map(|w| format!(
+                        "{}+{:#x} div_ch {}",
+                        at(w.interactivity_mut),
+                        w.slot_offset,
+                        at(w.div_children)
+                     )),
                   )
                }),
+         );
+         report(
+            "relative time",
+            desktop::relative_time_rounding(ix).map(|rt| {
+               format!(
+                  "bucket {}, round {}, {} sites",
+                  at(rt.func),
+                  at(rt.round),
+                  rt.sites.len()
+               )
+            }),
+         );
+         report(
+            "profile banner",
+            desktop::profile_banner(image).map(|b| {
+               format!(
+                  "render {}, img_new {} ({:#x} B), into_any {}, fit {}, id {}, media +{:#x}",
+                  at(b.render),
+                  at(b.img_new),
+                  b.img_size,
+                  at(b.img_into_any),
+                  at(b.img_set_fit),
+                  at(b.id_new),
+                  b.media_offset,
+               )
+            }),
          );
       },
       // Desktop Phoenix built for arm64, on macOS or Linux.

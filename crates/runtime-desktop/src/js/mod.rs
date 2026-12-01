@@ -97,7 +97,11 @@ pub struct Desktop<'js> {
    /// `phoenix.ui.hideCount` holds by id and plugin.
    pub hidden_counts:    RefCell<Vec<(u64, String, Count)>>,
    /// `phoenix.ui.disableCallIdle` holds by id and plugin.
-   pub idle_off:         RefCell<Vec<(u64, String, Timer)>>,
+   pub idle_off:            RefCell<Vec<(u64, String, Timer)>>,
+   /// `phoenix.ui.floorRelativeTimestamps` holds by id and plugin.
+   pub floor_relative_time: RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.viewProfileBanners` holds by id and plugin.
+   pub view_profile_banners: RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.addUserPanel` panels by id and plugin.
    pub user_panels:      RefCell<Vec<(u64, String)>>,
    /// The presses of those panels' buttons.
@@ -254,6 +258,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let mut off = registry.idle_off.borrow_mut();
    off.retain(|(_, plugin, _)| plugin != name);
    call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
+
+   let mut floor = registry.floor_relative_time.borrow_mut();
+   floor.retain(|(_, plugin)| plugin != name);
+   crate::relative_time::set_floor(!floor.is_empty());
+
+   let mut banners = registry.view_profile_banners.borrow_mut();
+   banners.retain(|(_, plugin)| plugin != name);
+   crate::view_icons::set_enabled(!banners.is_empty());
 
    ui::unload_user_panels(&registry, name);
 

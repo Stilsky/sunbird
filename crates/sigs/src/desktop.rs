@@ -1781,11 +1781,68 @@ pub fn dm_row(image: &Image<'_>) -> Found<DmRow> {
 pub struct MessageHeader {
    /// The calls adding the name, one per display mode.
    pub sites:      Vec<HeaderSite>,
+   /// The calls adding the timestamp node, one per display mode.
+   pub time_sites: Vec<TimeSite>,
    /// What the islands hand the detours, which the slots are read from.
    pub frame:      Frame,
    /// `child_node(node, child) -> node`, adding a node as a child.
    pub child_node: usize,
    pub svg:        NodeSvg,
+   pub text:       NodeText,
+}
+
+/// A `call` adding the timestamp node to a header row (`child_node` or
+/// `child_node_opt`).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TimeSite {
+   pub site:   usize,
+   /// The original callee at `site`.
+   pub callee: usize,
+   /// `[frame+slot]` holds the message id at the call.
+   pub slot:   usize,
+}
+
+/// `Node::wrap_gpui` symbols decoded from the message header timestamp's
+/// tooltip wrapper, letting a `Node` wrap its rendered GPUI children in a
+/// custom `AnyElement` (such as Mana's `Clickable` tooltip).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeWrap {
+   /// `Rc<Node>::make_mut(&mut node) -> *mut Node`.
+   pub make_mut:          usize,
+   /// `Node::interactivity_mut(node) -> *mut Interactivity`.
+   pub interactivity_mut: usize,
+   /// Drops the previous `Option<Rc<dyn Fn>>` at `interactivity + slot_offset`.
+   pub drop_slot:         usize,
+   /// Byte offset of the `Option<Rc<dyn Fn>>` wrapper slot in `Interactivity`.
+   pub slot_offset:       usize,
+   /// `Div::children(sret: *mut RawDiv, div: *mut RawDiv, children: *mut Vec<AnyElement>)`.
+   pub div_children:      usize,
+}
+
+/// Discord's `Rc<Node>` text-span primitives, decoded from the header
+/// builders' `message-time-{id}` node construction.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct NodeText {
+   /// `node_new() -> Rc<Node>`.
+   pub new:            usize,
+   /// `set_inline(node, 1) -> node`, if found.
+   pub set_inline:     Option<usize>,
+   /// `set_margin_left(node, px: f32) -> node`, if found.
+   pub margin_left:    Option<usize>,
+   /// `(set_typography(node, variant: u16) -> node, variant)`, if found.
+   pub typography:     Option<(usize, u16)>,
+   /// `set_text_color(node, rgba: u32) -> node`, if found.
+   pub text_color:     Option<usize>,
+   /// `SharedString::from_str(out, ptr, len) -> out`.
+   pub shared_str_new: usize,
+   /// `Node::push_child(node, &NodeChild, push_impl) -> node`.
+   pub push_child:     usize,
+   /// The third argument (`push_impl`) passed to `push_child`.
+   pub push_impl:      usize,
+   /// The `NodeChild::Text` discriminant written at `+0`.
+   pub text_tag:       u32,
+   /// `Node::wrap_gpui` symbols for attaching native GPUI hover tooltips.
+   pub node_wrap:      Option<NodeWrap>,
 }
 
 /// Discord's node SVG leaf, drawn from an asset path.
@@ -1811,6 +1868,8 @@ pub struct HeaderSite {
 
 /// The app tag's element id template, loaded by the two header row builders.
 const HEADER_APP_TAG: &[u8] = b"\x0fheader-app-tag-\xc0\x00";
+/// The timestamp's element id template, loaded by the same header row builders.
+const MESSAGE_TIME: &[u8] = b"\x0dmessage-time-\xc0\x00";
 /// The most header row builders a build has had.
 pub const MAX_HEADER_BUILDERS: usize = 3;
 /// A bundled icon drawn as a node SVG leaf.
@@ -1892,11 +1951,332 @@ pub fn message_header(image: &Image<'_>, body: usize) -> Found<MessageHeader> {
       sites.push(HeaderSite { site, slot: *slot });
    }
    let child_node = child_node.ok_or("header child_node not found")?;
+   let (time_sites, text) = node_text_and_time_sites(image, &builders, &decoded, child_node)?;
    Ok(MessageHeader {
       sites,
+      time_sites,
       frame: Frame::of(Abi::of(image)),
       child_node,
       svg: node_svg(image, body)?,
+      text,
+   })
+}
+
+/// Decodes `NodeText` primitives and timestamp-insertion calls from the
+/// header builders' `message-time-{id}` construction.
+#[expect(clippy::too_many_lines, reason = "decodes the timestamp builder in one pass")]
+fn node_text_and_time_sites(
+   image: &Image<'_>,
+   builders: &[usize],
+   decoded: &[(usize, Vec<ChildAdd>)],
+   child_node: usize,
+) -> Found<(Vec<TimeSite>, NodeText)> {
+   let abi = Abi::of(image);
+   let all: HashSet<usize> = builders.iter().copied().collect();
+   let time_anchors: Vec<usize> = image
+      .find_bytes(MESSAGE_TIME)
+      .into_iter()
+      .filter(|&addr| {
+         lea_refs(image, addr)
+            .into_iter()
+            .filter_map(|lea| Some(image.function_bounds(lea)?.0))
+            .any(|func| all.contains(&func))
+      })
+      .collect();
+   let time_anchor = one("message-time template", &time_anchors)?;
+
+   // `child_node` sets `arg2 = push_impl` right before calling `push_child`.
+   let child_lines = phoenix_hook::x86::disasm(
+      function_code(image, child_node, "child_node")?,
+      child_node,
+      usize::MAX,
+   );
+   let push_child = child_lines
+      .iter()
+      .find_map(|line| callee(image, line))
+      .ok_or("Node::push_child not found in child_node")?;
+   let impl_reg = format!("lea {},", reg_name(abi.arg(2)));
+   let push_impl = child_lines
+      .iter()
+      .find_map(|line| {
+         line.text
+            .starts_with(&impl_reg)
+            .then_some(line.target)
+            .flatten()
+      })
+      .ok_or("Node::push_child impl not found in child_node")?;
+
+   let fn_calls = |func: usize| -> Vec<usize> {
+      let Ok(code) = function_code(image, func, "") else {
+         return Vec::new();
+      };
+      phoenix_hook::x86::disasm(code, func, usize::MAX)
+         .iter()
+         .filter_map(|line| callee(image, line))
+         .collect()
+   };
+
+   let is_child_node_opt = |func: usize| -> bool {
+      let Ok(code) = function_code(image, func, "") else {
+         return false;
+      };
+      let lines = phoenix_hook::x86::disasm(code, func, 64);
+      let arg1 = reg_name(abi.arg(1));
+      let checks_null = lines.iter().any(|line| {
+         (line.text.starts_with("test ") && line.text.contains(&arg1))
+            || line.text.starts_with("test rdi,rdi")
+            || line.text.starts_with("test rsi,rsi")
+            || line.text.starts_with("test rdx,rdx")
+      });
+      let writes_tag_zero = lines
+         .iter()
+         .any(|line| line.text.starts_with("and dword ptr [") && line.text.ends_with("],0"));
+      checks_null && writes_tag_zero
+   };
+
+   let parse_imm = |text: &str| -> Option<usize> {
+      text
+         .strip_suffix('h')
+         .map_or_else(|| text.parse().ok(), |hex| usize::from_str_radix(hex, 16).ok())
+   };
+
+   // `convert` inside `push_text` builds a `SharedString` (first call) and
+   // writes `mov dword ptr [reg], <tag>` for `NodeChild::Text`.
+   let decode_push_text = |func: usize| -> Option<(usize, u32)> {
+      let calls = fn_calls(func);
+      if calls.len() != 2 {
+         return None;
+      }
+      let convert = calls[0];
+      let push = calls[1];
+      if push != push_child && !same_code(image, push, push_child) {
+         return None;
+      }
+      let code = function_code(image, convert, "").ok()?;
+      let lines = phoenix_hook::x86::disasm(code, convert, 64);
+      let shared_str_new = lines.iter().find_map(|line| callee(image, line))?;
+      let text_tag = lines.iter().find_map(|line| {
+         let rest = line.text.strip_prefix("mov dword ptr [")?;
+         let (_, imm) = rest.split_once("],")?;
+         let val = u32::try_from(parse_imm(imm)?).ok()?;
+         (1..=8).contains(&val).then_some(val)
+      })?;
+      Some((shared_str_new, text_tag))
+   };
+
+   let arg1_16 = match abi {
+      Abi::Win64 => "dx",
+      Abi::SysV => "si",
+   };
+   let arg1_8 = match abi {
+      Abi::Win64 => "dl",
+      Abi::SysV => "sil",
+   };
+   let ret_to_arg0 = format!("mov {},rax", reg_name(abi.arg(0)));
+
+   let mut time_sites = Vec::new();
+   let mut shared_str_new = None;
+   let mut text_tag = None;
+   let mut node_new = None;
+   let mut set_inline = None;
+   let mut margin_left = None;
+   let mut typography = None;
+   let mut text_color = None;
+   let mut node_wrap = None;
+
+   for (&func, (slot, _)) in builders.iter().zip(decoded) {
+      let lines = phoenix_hook::x86::disasm(
+         function_code(image, func, "header builder")?,
+         func,
+         usize::MAX,
+      );
+      let Some(at_time) = lines.iter().position(|line| line.target == Some(time_anchor)) else {
+         continue;
+      };
+
+      // Locate `push_text` right after `message-time-`.
+      let after_end = (at_time + 140).min(lines.len());
+      let Some((push_at, (ss_new, tag))) =
+         (at_time..after_end).find_map(|i| Some((i, decode_push_text(callee(image, &lines[i])?)?)))
+      else {
+         continue;
+      };
+      shared_str_new.get_or_insert(ss_new);
+      text_tag.get_or_insert(tag);
+
+      // The first hookable `child_node` or `child_node_opt` call after
+      // `push_text` attaches the timestamp node to the header row.
+      let attach_end = (push_at + 180).min(lines.len());
+      if let Some((attach_i, site, target)) = (push_at + 1..attach_end).find_map(|i| {
+         let line = &lines[i];
+         if !hookable(image, line) {
+            return None;
+         }
+         let target = callee(image, line)?;
+         let is_attach = target == child_node
+            || same_code(image, target, child_node)
+            || is_child_node_opt(target);
+         is_attach.then_some((i, line.addr, target))
+      }) {
+         time_sites.push(TimeSite {
+            site,
+            callee: target,
+            slot: *slot,
+         });
+         if node_wrap.is_none() {
+            node_wrap = lines[push_at + 1..attach_i]
+               .iter()
+               .rev()
+               .filter_map(|l| callee(image, l))
+               .find_map(|fn_addr| decode_node_wrap(image, fn_addr));
+         }
+      }
+
+      // Decode the timestamp node's constructor and style setters before
+      // `at_time` (only needs to succeed in one builder).
+      let before_start = at_time.saturating_sub(140);
+      let before = &lines[before_start..at_time];
+
+      if text_color.is_none() {
+         text_color = before.iter().rev().find_map(|line| {
+            let target = callee(image, line)?;
+            let calls = fn_calls(target);
+            if calls.len() != 2 {
+               return None;
+            }
+            let set_hsla = calls[1];
+            let code = function_code(image, set_hsla, "").ok()?;
+            let body = phoenix_hook::x86::disasm(code, set_hsla, 32);
+            let sets_color_flag = body
+               .iter()
+               .any(|l| l.text.starts_with("mov dword ptr [rax+") && l.text.ends_with("],1"));
+            let writes_xmm = body
+               .iter()
+               .any(|l| l.text.starts_with("movups [rax+") && l.text.ends_with(",xmm0"));
+            (sets_color_flag && writes_xmm).then_some(target)
+         });
+      }
+
+      if typography.is_none() {
+         let mov16 = format!("mov {arg1_16},");
+         typography = before.iter().enumerate().rev().find_map(|(i, line)| {
+            let target = callee(image, line)?;
+            let variant = before[i.saturating_sub(5)..i].iter().rev().find_map(|prev| {
+               let imm = prev.text.strip_prefix(&mov16)?;
+               let val = u16::try_from(parse_imm(imm)?).ok()?;
+               (1..=0x40).contains(&val).then_some(val)
+            })?;
+            let calls = fn_calls(target);
+            (calls.len() == 2).then_some((target, variant))
+         });
+      }
+
+      if let Some((typo_fn, _)) = typography
+         && let Some(typo_idx) = before.iter().rposition(|l| callee(image, l) == Some(typo_fn))
+      {
+         let prior = &before[..typo_idx];
+         if margin_left.is_none() {
+            margin_left = prior.iter().rev().find_map(|line| {
+               let target = callee(image, line)?;
+               let code = function_code(image, target, "").ok()?;
+               let body = phoenix_hook::x86::disasm(code, target, 32);
+               let shifts_f32 = body
+                  .iter()
+                  .any(|l| l.text.starts_with("shl ") && l.text.ends_with(",20h"));
+               let stores_style = body
+                  .iter()
+                  .any(|l| l.text.starts_with("mov [rax+") && !l.text.contains("],rax"));
+               (shifts_f32 && stores_style).then_some(target)
+            });
+         }
+         if set_inline.is_none() {
+            let mov_one = format!("mov {arg1_8},1");
+            set_inline = prior.iter().enumerate().rev().find_map(|(i, line)| {
+               let target = callee(image, line)?;
+               let has_one = prior[i.saturating_sub(4)..i]
+                  .iter()
+                  .any(|prev| prev.text == mov_one);
+               if !has_one {
+                  return None;
+               }
+               let code = function_code(image, target, "").ok()?;
+               let body = phoenix_hook::x86::disasm(code, target, 32);
+               let stores_byte = body
+                  .iter()
+                  .any(|l| l.text.starts_with("mov [rax+") && l.text.ends_with('l'));
+               stores_byte.then_some(target)
+            });
+         }
+         if node_new.is_none()
+            && let Some(inline_fn) = set_inline
+            && let Some(inline_idx) = prior.iter().rposition(|l| callee(image, l) == Some(inline_fn))
+         {
+            node_new = prior[..inline_idx].iter().enumerate().rev().find_map(|(i, line)| {
+               let target = callee(image, line)?;
+               let feeds_inline = prior[i + 1..inline_idx]
+                  .iter()
+                  .any(|next| next.text == ret_to_arg0);
+               feeds_inline.then_some(target)
+            });
+         }
+      }
+   }
+
+   if time_sites.is_empty() {
+      return Err("header timestamp attach sites not found".to_owned());
+   }
+   let node_new = node_new.ok_or("header node_new not found")?;
+   Ok((time_sites, NodeText {
+      new: node_new,
+      set_inline,
+      margin_left,
+      typography,
+      text_color,
+      shared_str_new: shared_str_new.ok_or("SharedString::from_str not found in header")?,
+      push_child,
+      push_impl,
+      text_tag: text_tag.ok_or("NodeChild::Text tag not found")?,
+      node_wrap,
+   }))
+}
+
+/// Decodes [`NodeWrap`] from a `Node::wrap_gpui` setter (called right before
+/// attaching the Cozy timestamp node): finds `make_mut`, `interactivity_mut`,
+/// `drop_slot`, the `slot_offset` (`add reg, disp`), and `Div::children` from
+/// the closure vtable's `Fn::call` slot.
+fn decode_node_wrap(image: &Image<'_>, setter: usize) -> Option<NodeWrap> {
+   let code = function_code(image, setter, "").ok()?;
+   let lines = phoenix_hook::x86::disasm(code, setter, usize::MAX);
+   let calls: Vec<usize> = lines.iter().filter_map(|l| callee(image, l)).collect();
+   if calls.len() < 4 {
+      return None;
+   }
+   let (make_mut, interactivity_mut, drop_slot) = (calls[1], calls[2], calls[3]);
+   let slot_offset = lines.iter().find_map(|l| {
+      let rest = l.text.strip_prefix("add rcx,")?;
+      let hex = rest.strip_suffix('h')?;
+      let off = usize::from_str_radix(hex, 16).ok()?;
+      (0x100..0x400).contains(&off).then_some(off)
+   })?;
+   let vtbl = lines.iter().find_map(|l| {
+      l.text.starts_with("lea rax,[").then_some(l.target?)
+   })?;
+   let call_fn = usize::from_le_bytes(image.read(vtbl + 32, 8)?.try_into().ok()?);
+   let cb_code = function_code(image, call_fn, "").ok()?;
+   let cb_lines = phoenix_hook::x86::disasm(cb_code, call_fn, usize::MAX);
+   let div_children = cb_lines.iter().enumerate().find_map(|(i, l)| {
+      if l.text == "mov ecx,88h" {
+         cb_lines[i + 1..].iter().take(12).find_map(|n| callee(image, n))
+      } else {
+         None
+      }
+   })?;
+   Some(NodeWrap {
+      make_mut,
+      interactivity_mut,
+      drop_slot,
+      slot_offset,
+      div_children,
    })
 }
 
@@ -4138,6 +4518,196 @@ pub fn icon_names(image: &Image<'_>) -> Found<Vec<String>> {
       return Err(format!("icon table holds {} names", names.len()));
    }
    Ok(names)
+}
+
+/// The 6 `f64::round` call sites inside `libdiscord`'s Moment-compatible
+/// relative-timestamp bucketer (`intl/src/relative.rs`), used by
+/// `phoenix.ui.floorRelativeTimestamps`.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RelativeTimeRounding {
+   /// The bucketing function (`relative_bucket`).
+   pub func:  usize,
+   /// The `f64::round` callee all 6 sites invoke.
+   pub round: usize,
+   /// The 6 hookable `call round` instruction addresses inside `func`.
+   pub sites: [usize; 6],
+}
+
+/// Locates [`RelativeTimeRounding`] from `relative.rs` panic locations.
+///
+/// Finds the callee computing Moment's `daysToMonths` (`146097.0`) with six
+/// hookable calls to `f64::round` (seconds, minutes, hours, days, months,
+/// years).
+pub fn relative_time_rounding(ix: &crate::index::Index<'_>) -> Found<RelativeTimeRounding> {
+   let image = ix.image;
+   let days_400y = 146_097.0_f64.to_le_bytes();
+   let mut cands: Vec<usize> = ix
+      .source("relative.rs")
+      .iter()
+      .flat_map(crate::index::Func::calls)
+      .collect();
+   cands.sort_unstable();
+   cands.dedup();
+   let mut found = Vec::new();
+   for func in cands {
+      let Ok(code) = function_code(image, func, "") else {
+         continue;
+      };
+      let lines = phoenix_hook::x86::disasm(code, func, usize::MAX);
+      let uses_moment_months = lines
+         .iter()
+         .any(|line| line.target.and_then(|t| image.read(t, 8)) == Some(&days_400y[..]));
+      if !uses_moment_months {
+         continue;
+      }
+      let calls: Vec<(usize, usize)> = lines
+         .iter()
+         .filter(|line| hookable(image, line))
+         .filter_map(|line| Some((line.addr, callee(image, line)?)))
+         .collect();
+      let Ok(calls): Result<[(usize, usize); 6], _> = calls.try_into() else {
+         continue;
+      };
+      let round = calls[0].1;
+      if calls.iter().all(|&(_, target)| target == round) {
+         found.push(RelativeTimeRounding {
+            func,
+            round,
+            sites: calls.map(|(site, _)| site),
+         });
+      }
+   }
+   one("relative timestamp rounding function", &found)
+}
+
+/// `ProfileBanner::render` and the GPUI `Img` helpers used to make profile
+/// banners clickable and show them in an in-app image lightbox.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProfileBanner {
+   /// `ProfileBanner::render(sret: *mut RawDiv, self: *mut u8, window, cx)`.
+   pub render:        usize,
+   /// `Rc<ImgData>::object_fit(rc_img, fit: u8) -> rc_img`.
+   pub img_set_fit:   usize,
+   /// `ElementId::named_child(sret, parent_id, name_ptr, name_len)`.
+   pub id_new:        usize,
+   /// `Img::new(sret: *mut [u8; img_size], rc_img, id)`.
+   pub img_new:       usize,
+   /// `Img::into_any_element(sret: *mut RawAnyElement, img)`.
+   pub img_into_any:  usize,
+   /// Byte size of GPUI's `Img` element.
+   pub img_size:      usize,
+   /// Offset of the `Option<BannerMedia>` tag byte (`0xFF` = `None`).
+   pub media_offset:  usize,
+   /// Offset of `Rc<ImgData>` inside `ProfileBanner`.
+   pub rc_img_offset: usize,
+   /// Offset of `Rc<str>` banner URL inside `ProfileBanner`.
+   pub url_offset:    usize,
+}
+
+/// Locates `ProfileBanner::render` and its `Img` element helpers.
+///
+/// Anchors on the `"banner-image"` element id load inside `ProfileBanner::render`,
+/// then decodes `img_set_fit` (`mov dl, 5; call`), `id_new`, `img_new`, the
+/// `Img` byte size (`mov ecx, imm; rep movsb`), and `img_into_any` from the
+/// wrapper call immediately following the copy.
+pub fn profile_banner(image: &Image<'_>) -> Found<ProfileBanner> {
+   let parse_imm = |text: &str| {
+      text
+         .strip_suffix('h')
+         .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+         .or_else(|| text.parse::<usize>().ok())
+   };
+   let mut found = Vec::new();
+   for lit in image.find_bytes(b"banner-image") {
+      for lea in lea_refs(image, lit) {
+         let Some((func, end)) = image.function_bounds(lea) else {
+            continue;
+         };
+         if found.iter().any(|p: &ProfileBanner| p.render == func) {
+            continue;
+         }
+         let Some(before) = image.read(lea.saturating_sub(0x28), 0x28) else {
+            continue;
+         };
+         let before_lines = phoenix_hook::x86::disasm(before, lea.saturating_sub(0x28), usize::MAX);
+         let Some(img_set_fit) = before_lines.windows(2).find_map(|w| {
+            (w[0].text == "mov dl,5").then(|| callee(image, &w[1])).flatten()
+         }) else {
+            continue;
+         };
+         let after_len = (end - lea).min(0x180);
+         let Some(after) = image.read(lea, after_len) else {
+            continue;
+         };
+         let after_lines = phoenix_hook::x86::disasm(after, lea, usize::MAX);
+         let after_calls: Vec<usize> = after_lines
+            .iter()
+            .filter_map(|line| callee(image, line))
+            .take(2)
+            .collect();
+         if after_calls.len() < 2 {
+            continue;
+         }
+         let (id_new, img_new) = (after_calls[0], after_calls[1]);
+         let mut img_size = None;
+         let mut img_wrap = None;
+         for (idx, line) in after_lines.iter().enumerate() {
+            if let Some(rest) = line.text.strip_prefix("mov ecx,")
+               && let Some(sz) = parse_imm(rest)
+               && (0x200..=0x600).contains(&sz)
+               && after_lines[idx..].iter().take(6).any(|l| l.text.starts_with("rep movsb"))
+            {
+               img_size = Some(sz);
+               img_wrap = after_lines[idx..]
+                  .iter()
+                  .filter_map(|l| callee(image, l))
+                  .find(|&c| c != img_new);
+            }
+         }
+         let (Some(img_size), Some(img_wrap)) = (img_size, img_wrap) else {
+            continue;
+         };
+         let Ok(wrap_code) = function_code(image, img_wrap, "") else {
+            continue;
+         };
+         let Some(img_into_any) = phoenix_hook::x86::disasm(wrap_code, img_wrap, 20)
+            .iter()
+            .find_map(|l| callee(image, l))
+         else {
+            continue;
+         };
+         let Ok(head_code) = image
+            .read(func, lea - func)
+            .ok_or("profile banner head unmapped")
+         else {
+            continue;
+         };
+         let head_lines = phoenix_hook::x86::disasm(head_code, func, usize::MAX);
+         let Some(media_offset) = head_lines.windows(2).find_map(|w| {
+            if w[1].text != "cmp al,0FFh" {
+               return None;
+            }
+            let rest = w[0].text.strip_prefix("mov al,[")?;
+            let (_, disp) = rest.split_once('+')?;
+            let disp = disp.strip_suffix(']')?;
+            parse_imm(disp)
+         }) else {
+            continue;
+         };
+         found.push(ProfileBanner {
+            render: func,
+            img_set_fit,
+            id_new,
+            img_new,
+            img_into_any,
+            img_size,
+            media_offset,
+            rc_img_offset: media_offset + 0x18,
+            url_offset: media_offset + 0x20,
+         });
+      }
+   }
+   one("profile banner", &found)
 }
 
 #[cfg(test)]

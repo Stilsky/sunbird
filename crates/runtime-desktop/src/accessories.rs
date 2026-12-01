@@ -76,11 +76,13 @@ pub struct RenderedAccessory {
    pub text:     String,
    pub color:    Option<u32>,
    pub tint:     Option<u32>,
-   /// Discord's own SVG icons with their colors, drawn in place of `text`
-   /// where icons can be drawn.
-   pub icons:    Vec<(&'static str, Option<u32>)>,
+   /// Discord's own SVG icons with their colors and optional hover tooltips,
+   /// drawn in place of `text` where icons can be drawn.
+   pub icons:    Vec<(&'static str, Option<u32>, Option<String>)>,
    /// Drawn at the end of a channel row, from `side: "end"`.
    pub end:      bool,
+   /// Drawn inline after the message timestamp, from `placement: "header"`.
+   pub header:   bool,
 }
 
 impl RenderedAccessory {
@@ -88,7 +90,11 @@ impl RenderedAccessory {
       gpui::Piece {
          text:  self.text.clone(),
          color: self.color,
-         icons: self.icons.clone(),
+         icons: self
+            .icons
+            .iter()
+            .map(|(path, color, _)| (*path, *color))
+            .collect(),
       }
    }
 }
@@ -112,6 +118,10 @@ static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
 static WORKER_TX: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 
 const MAX_CACHE_ENTRIES: usize = 8192;
+
+pub fn active() -> bool {
+   ACTIVE_COUNT.load(Ordering::Relaxed) > 0
+}
 
 pub fn set_active_count(count: usize) {
    ACTIVE_COUNT.store(count, Ordering::Release);
@@ -229,6 +239,16 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
       let _ = ensure_worker().send(message_id);
    }
    None
+}
+
+/// Header-placed message accessories (`placement: "header"`) for `message_id`,
+/// queueing evaluation on a cache miss.
+pub fn lookup_cached_header(message_id: u64) -> Vec<RenderedAccessory> {
+   lookup_cached(message_id)
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|item| item.header)
+      .collect()
 }
 
 /// Fast read-only tint lookup for `build_body_detour` (called inside
@@ -455,7 +475,7 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
    let tint = items.iter().rev().find_map(|item| item.tint);
    let lines = items
       .into_iter()
-      .filter(|item| !item.text.is_empty())
+      .filter(|item| !item.header && !item.text.is_empty())
       .map(|item| (item.text, item.color))
       .collect::<Vec<_>>();
    if lines.is_empty() && tint.is_none() {
