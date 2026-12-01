@@ -183,7 +183,8 @@ async function load(userId: string) {
 function date(timestamp: number) {
   if (!timestamp) return "";
   const ms = timestamp > 100_000_000_000 ? timestamp : timestamp * 1000;
-  return new Date(ms).toISOString().slice(0, 10);
+  const d = new Date(ms);
+  return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`;
 }
 
 const canVote = (review: Review) => review.id !== 0 && review.type === 0;
@@ -278,6 +279,19 @@ async function username(userId: string): Promise<string | undefined> {
   const known = profile(userId);
   if (known.name) return known.name;
   try {
+    const rows = await phoenix.stores.sql<{ g?: string; u?: string }>(
+      "SELECT json_extract(CAST(v AS TEXT), '$.global_name') AS g, json_extract(CAST(v AS TEXT), '$.username') AS u FROM users WHERE k = ? LIMIT 1",
+      userId.padStart(20, "0"),
+    );
+    const hit = rows[0]?.g || rows[0]?.u;
+    if (hit) {
+      known.name = hit;
+      return hit;
+    }
+  } catch {
+    // Fall back to the Discord API below.
+  }
+  try {
     const user = (await phoenix.discord.get(`/users/${userId}`)).json<{ username?: string; global_name?: string }>();
     known.name = user.global_name || user.username;
   } catch {
@@ -310,17 +324,21 @@ const tab = phoenix.ui.addProfileTab({
       }
     }
     const reviews = known.page?.reviews ?? [];
-    const count = known.page?.reviewCount ?? reviews.length;
+    const realCount = reviews.filter((r) => canVote(r)).length;
+    const count = known.page?.reviewCount ?? realCount;
+    const name = await username(userId);
+    const title = name
+      ? `${name}'s Reviews (${count} Review${count === 1 ? "" : "s"})`
+      : `User Reviews (${count} Review${count === 1 ? "" : "s"})`;
     blocks.push({
       type: "text",
-      title: "USER REVIEWS",
-      text: `${count} review${count === 1 ? "" : "s"}${known.rating !== undefined ? ` · rating ${known.rating}` : ""}`,
+      title,
+      text: known.rating !== undefined ? `Rating ${known.rating}` : "",
     });
     if (known.notice) {
       blocks.push({ type: "text", text: known.notice.text, color: known.notice.error ? 0xfff23f42 : undefined });
     }
     if (token()) {
-      const name = await username(userId);
       blocks.push({
         type: "input",
         placeholder: name ? `Review @${name}` : "Write a review",
@@ -330,7 +348,7 @@ const tab = phoenix.ui.addProfileTab({
     } else {
       blocks.push({
         type: "button",
-        label: "Log in to ReviewDB with Discord",
+        label: "You need to authorize to review users!",
         onPress: () => {
           known.notice = { text: "Authorize ReviewDB on Discord's screen to log in." };
           redraw(userId);

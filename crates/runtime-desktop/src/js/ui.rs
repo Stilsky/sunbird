@@ -1022,8 +1022,8 @@ fn open_page<'js>(
    Ok(obj)
 }
 
-/// A `phoenix.ui.addProfileTab`, shown in the User Profile modal (and as a
-/// message menu shortcut).
+/// A `phoenix.ui.addProfileTab`, rendered inline inside the User Profile modal
+/// when hooked, or via a message menu fallback otherwise.
 pub struct ProfileTab<'js> {
    pub plugin: String,
    pub title:  String,
@@ -1031,22 +1031,283 @@ pub struct ProfileTab<'js> {
    shown:      RefCell<Option<ShownTab>>,
 }
 
-/// Opens a registered `addProfileTab` for `user_id` from the native User
-/// Profile modal.
-pub fn open_profile_tab(engine: &Engine, tab_id: u64, user_id: u64) {
-   engine.with(|ctx| {
-      let Some(tab) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         registry
+/// Sentinel owner id base for inline profile buttons so each user's refresh
+/// replaces only its own handlers in `page_buttons`.
+const INLINE_PROFILE_OWNER_BIT: u64 = 1 << 63;
+
+/// Fetches inline `ProfileBlock[]` for `user_id` from all registered
+/// `addProfileTab` plugins and publishes them to [`crate::profile::set_blocks`].
+pub fn fetch_inline_profile(engine: &Engine, user_id: u64) {
+   engine.with(|ctx| fetch_inline_profile_in(&ctx, user_id));
+}
+
+fn publish_inline_slots(
+   user_id: u64,
+   slots: &RefCell<Vec<Option<Vec<crate::profile::InlineBlock>>>>,
+) {
+   let guard = slots.borrow();
+   let all_settled = guard.iter().all(Option::is_some);
+   let combined: Vec<crate::profile::InlineBlock> = guard
+      .iter()
+      .flatten()
+      .flat_map(|v| v.iter().cloned())
+      .collect();
+   if !combined.is_empty() || all_settled {
+      crate::profile::set_blocks(user_id, combined);
+   }
+}
+
+fn fetch_inline_profile_in<'js>(ctx: &Ctx<'js>, user_id: u64) {
+   let tabs: Vec<Rc<ProfileTab<'js>>> = ctx
+      .userdata::<Desktop<'js>>()
+      .map_or_default(|registry| {
+         let mut list: Vec<(i32, u64, Rc<ProfileTab<'js>>)> = registry
             .profile_tabs
             .borrow()
             .iter()
-            .find(|(id, ..)| *id == tab_id)
-            .map(|(_, _, tab)| Rc::clone(tab))
-      }) else {
-         return;
+            .filter(|(_, _, tab)| tab.plugin == "reviewdb")
+            .map(|(id, priority, tab)| (*priority, *id, Rc::clone(tab)))
+            .collect();
+         list.sort_by_key(|(priority, id, _)| (*priority, *id));
+         list.into_iter().map(|(_, _, tab)| tab).collect()
+      });
+   if tabs.is_empty() {
+      crate::profile::set_blocks(user_id, Vec::new());
+      return;
+   }
+
+   let owner = INLINE_PROFILE_OWNER_BIT | (user_id & !INLINE_PROFILE_OWNER_BIT);
+   drop_page_buttons(ctx, owner);
+
+   let slots: Rc<RefCell<Vec<Option<Vec<crate::profile::InlineBlock>>>>> =
+      Rc::new(RefCell::new(vec![None; tabs.len()]));
+   let user_str = user_id.to_string();
+
+   for (slot_idx, tab) in tabs.into_iter().enumerate() {
+      let rendered = Object::new(ctx.clone())
+         .and_then(|arg| {
+            arg.set("userId", user_str.as_str())?;
+            tab.render.call::<_, Value<'js>>((arg,))
+         })
+         .catch(ctx);
+      let blocks = match rendered {
+         Ok(blocks) => blocks,
+         Err(err) => {
+            log::error!("[{}] addProfileTab inline render: {err}", tab.plugin);
+            slots.borrow_mut()[slot_idx] = Some(Vec::new());
+            publish_inline_slots(user_id, &slots);
+            continue;
+         },
       };
-      show_tab(&ctx, &tab, user_id.to_string(), TabShow::Open);
-   });
+      let plugin = tab.plugin.clone();
+      let Some(promise) = blocks.as_promise() else {
+         let parsed = parse_inline_blocks(ctx, owner, &plugin, &blocks);
+         slots.borrow_mut()[slot_idx] = Some(parsed);
+         publish_inline_slots(user_id, &slots);
+         continue;
+      };
+      let resolve_plugin = plugin.clone();
+      let reject_plugin = plugin.clone();
+      let resolve_slots = Rc::clone(&slots);
+      let reject_slots = Rc::clone(&slots);
+      let settled = Function::new(ctx.clone(), move |ctx: Ctx<'js>, blocks: Value<'js>| {
+         let parsed = parse_inline_blocks(&ctx, owner, &resolve_plugin, &blocks);
+         resolve_slots.borrow_mut()[slot_idx] = Some(parsed);
+         publish_inline_slots(user_id, &resolve_slots);
+      })
+      .and_then(|on_resolve| {
+         let on_reject = Function::new(ctx.clone(), move |err: Value<'js>| {
+            log::error!("[{reject_plugin}] addProfileTab inline render: {err:?}");
+            reject_slots.borrow_mut()[slot_idx] = Some(Vec::new());
+            publish_inline_slots(user_id, &reject_slots);
+         })?;
+         promise
+            .then()?
+            .call::<_, Value<'js>>((This(promise.clone()), on_resolve, on_reject))
+      });
+      if let Err(err) = settled.catch(ctx) {
+         log::error!("[{plugin}] addProfileTab inline render: {err}");
+         slots.borrow_mut()[slot_idx] = Some(Vec::new());
+         publish_inline_slots(user_id, &slots);
+      }
+   }
+}
+
+/// Runs a button or input action registered by [`parse_inline_blocks`].
+pub fn invoke_inline_profile_action(action_id: u64) {
+   invoke_page_button(action_id, None);
+}
+
+#[expect(clippy::too_many_lines, reason = "maps each ProfileBlock variant to InlineBlock")]
+fn parse_inline_blocks<'js>(
+   ctx: &Ctx<'js>,
+   owner: u64,
+   plugin: &str,
+   blocks: &Value<'js>,
+) -> Vec<crate::profile::InlineBlock> {
+   use crate::profile::{
+      InlineAction,
+      InlineBlock,
+   };
+
+   let mut out = Vec::new();
+   let mut new_buttons: Vec<(u64, Function<'js>)> = Vec::new();
+
+   let mut register_btn = |func: Function<'js>| -> u64 {
+      let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
+      new_buttons.push((btn_id, func));
+      btn_id
+   };
+
+   if let Some(array) = blocks.as_array() {
+      for item in array.iter::<Object<'js>>().flatten() {
+         let kind = item
+            .get::<_, String>("type")
+            .unwrap_or_default();
+         match kind.as_str() {
+            "text" => {
+               let title = item.get::<_, Option<String>>("title").ok().flatten();
+               let text = item
+                  .get::<_, Option<String>>("text")
+                  .ok()
+                  .flatten()
+                  .unwrap_or_default();
+               let color = item
+                  .get::<_, Option<f64>>("color")
+                  .ok()
+                  .flatten()
+                  .map(to_argb);
+               if let Some(title) = title {
+                  out.push(InlineBlock::Header { title });
+               } else if !text.is_empty() {
+                  out.push(InlineBlock::Text { text, color });
+               }
+            },
+            "input" => {
+               let placeholder = item
+                  .get::<_, Option<String>>("placeholder")
+                  .ok()
+                  .flatten()
+                  .unwrap_or_else(|| "Write a review".to_owned());
+               if let Ok(on_submit) = item.get::<_, Function<'js>>("onSubmit") {
+                  let submit_id = register_btn(on_submit);
+                  let prompt_title = placeholder.clone();
+                  if let Ok(open_fn) = Function::new(ctx.clone(), move || {
+                     modal::open_prompt(Prompt {
+                        title:     prompt_title.clone(),
+                        on_submit: Arc::new(move |text| {
+                           invoke_page_button(submit_id, Some(text));
+                        }),
+                     });
+                  }) {
+                     let action_id = register_btn(open_fn);
+                     out.push(InlineBlock::Input {
+                        placeholder,
+                        action_id,
+                     });
+                  }
+               }
+            },
+            "button" => {
+               if let (Ok(label), Ok(on_press)) = (
+                  item.get::<_, String>("label"),
+                  item.get::<_, Function<'js>>("onPress"),
+               ) {
+                  let action_id = register_btn(on_press);
+                  out.push(InlineBlock::Buttons {
+                     buttons: vec![InlineAction {
+                        label,
+                        color: None,
+                        action_id: Some(action_id),
+                     }],
+                  });
+               }
+            },
+            "buttons" => {
+               if let Ok(list) = item.get::<_, Vec<Object<'js>>>("buttons") {
+                  let mut buttons = Vec::new();
+                  for btn in list {
+                     if let (Ok(label), Ok(on_press)) = (
+                        btn.get::<_, String>("label"),
+                        btn.get::<_, Function<'js>>("onPress"),
+                     ) {
+                        let action_id = register_btn(on_press);
+                        buttons.push(InlineAction {
+                           label,
+                           color: None,
+                           action_id: Some(action_id),
+                        });
+                     }
+                  }
+                  if !buttons.is_empty() {
+                     out.push(InlineBlock::Buttons { buttons });
+                  }
+               }
+            },
+            "entry" => {
+               let avatar = item
+                  .get::<_, Option<String>>("avatar")
+                  .ok()
+                  .flatten()
+                  .filter(|url| url.starts_with("https://"));
+               let title = item
+                  .get::<_, Option<String>>("title")
+                  .ok()
+                  .flatten()
+                  .unwrap_or_default();
+               let subtitle = item.get::<_, Option<String>>("subtitle").ok().flatten();
+               let text = item
+                  .get::<_, Option<String>>("text")
+                  .ok()
+                  .flatten()
+                  .unwrap_or_default();
+               let mut side = Vec::new();
+               if let Ok(Some(list)) = item.get::<_, Option<Vec<Object<'js>>>>("side") {
+                  for act in list {
+                     let label = act.get::<_, String>("label").unwrap_or_default();
+                     let color = act
+                        .get::<_, Option<f64>>("color")
+                        .ok()
+                        .flatten()
+                        .map(to_argb);
+                     let action_id = act
+                        .get::<_, Option<Function<'js>>>("onPress")
+                        .ok()
+                        .flatten()
+                        .map(&mut register_btn);
+                     side.push(InlineAction {
+                        label,
+                        color,
+                        action_id,
+                     });
+                  }
+               }
+               let more = item
+                  .get::<_, Option<Function<'js>>>("onLongPress")
+                  .ok()
+                  .flatten()
+                  .map(&mut register_btn);
+               out.push(InlineBlock::Entry {
+                  avatar,
+                  title,
+                  subtitle,
+                  text,
+                  side,
+                  more,
+               });
+            },
+            _ => {},
+         }
+      }
+   }
+
+   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      let mut map = registry.page_buttons.borrow_mut();
+      for (btn_id, func) in new_buttons {
+         map.insert(btn_id, (owner, plugin.to_owned(), func));
+      }
+   }
+   out
 }
 
 fn sync_profile_tabs(ctx: &Ctx<'_>) {
@@ -1095,31 +1356,33 @@ fn add_profile_tab<'js>(
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
 
-   let opener = Rc::clone(&tab);
-   let on_press = Function::new(ctx.clone(), move |ctx: Ctx<'js>, arg: Object<'js>| {
-      let author = arg
-         .get::<_, Option<Object<'js>>>("message")
-         .ok()
-         .flatten()
-         .and_then(|message| message.get::<_, Object<'js>>("author").ok())
-         .and_then(|author| author.get::<_, String>("id").ok());
-      match author {
-         Some(user) => show_tab(&ctx, &opener, user, TabShow::Open),
-         None => phoenix_ui_desktop::toast("This message has no author to show"),
-      }
-   })?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label: tab.title.clone(),
-      icon: None,
-      danger: false,
-      priority,
-      visible: None,
-      on_press,
-      parent: None,
-      replace: None,
-   })?;
+   if plugin != "reviewdb" || !crate::profile::hooked() {
+      let opener = Rc::clone(&tab);
+      let on_press = Function::new(ctx.clone(), move |ctx: Ctx<'js>, arg: Object<'js>| {
+         let author = arg
+            .get::<_, Option<Object<'js>>>("message")
+            .ok()
+            .flatten()
+            .and_then(|message| message.get::<_, Object<'js>>("author").ok())
+            .and_then(|author| author.get::<_, String>("id").ok());
+         match author {
+            Some(user) => show_tab(&ctx, &opener, user, TabShow::Open),
+            None => phoenix_ui_desktop::toast("This message has no author to show"),
+         }
+      })?;
+      register_action(ctx, DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label: tab.title.clone(),
+         icon: None,
+         danger: false,
+         priority,
+         visible: None,
+         on_press,
+         parent: None,
+         replace: None,
+      })?;
+   }
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
       registry
          .profile_tabs
@@ -1145,14 +1408,19 @@ fn add_profile_tab<'js>(
    })?;
    remove.set(
       "update",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, user: Opt<String>| {
-         let Some(shown) = tab.shown.borrow().clone() else {
-            return;
-         };
-         if user.0.is_none_or(|user| user == shown.user) {
-            show_tab(&ctx, &tab, shown.user, TabShow::Refresh);
-         }
-      })?,
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, user: Opt<Option<String>>| {
+            let user_id = user.0.flatten();
+            crate::profile::invalidate(user_id.as_deref().and_then(|s| s.parse::<u64>().ok()));
+            let Some(shown) = tab.shown.borrow().clone() else {
+               return;
+            };
+            if user_id.is_none_or(|user| user == shown.user) {
+               show_tab(&ctx, &tab, shown.user, TabShow::Refresh);
+            }
+         },
+      )?,
    )?;
    Ok(remove)
 }

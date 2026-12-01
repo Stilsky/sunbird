@@ -15,6 +15,10 @@ pub trait DesktopOs {
    /// state keeps the token a forced update has to carry, 0 when not found.
    fn force_redraw(validation_offset: usize);
 
+   /// Sends an Escape key event to the active Discord window so open anchored
+   /// popouts (like the mini user profile) dismiss cleanly before a modal opens.
+   fn dismiss_popout() {}
+
    /// The calling thread's id as the OS and debuggers show it.
    #[cfg_attr(
       not(any(all(target_arch = "x86_64", any(windows, target_os = "linux")), target_os = "macos")),
@@ -48,6 +52,9 @@ mod windows {
 
    /// GPUI's `WM_GPUI_FORCE_UPDATE_WINDOW`, `WM_USER + 5`.
    const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = 0x0405;
+   const WM_KEYDOWN: u32 = 0x0100;
+   const WM_KEYUP: u32 = 0x0101;
+   const VK_ESCAPE: usize = 0x1B;
    const GWLP_USERDATA: i32 = -21;
 
    #[link(name = "kernel32")]
@@ -75,6 +82,12 @@ mod windows {
          let target = (std::process::id(), validation_offset);
          // SAFETY: `redraw_zed_window` reads `target` only during this call.
          unsafe { EnumWindows(redraw_zed_window, (&raw const target).addr().cast_signed()) };
+      }
+
+      fn dismiss_popout() {
+         let pid = std::process::id();
+         // SAFETY: `escape_zed_window` reads `pid` only during this call.
+         unsafe { EnumWindows(escape_zed_window, (&raw const pid).addr().cast_signed()) };
       }
 
       fn current_thread_id() -> u32 {
@@ -134,6 +147,31 @@ mod windows {
             }
          }
          InvalidateRect(hwnd, std::ptr::null(), 0);
+      }
+      1
+   }
+
+   unsafe extern "system" fn escape_zed_window(hwnd: isize, lparam: isize) -> i32 {
+      // SAFETY: `lparam` points to `dismiss_popout`'s local `u32` pid.
+      let want_pid = unsafe { *std::ptr::with_exposed_provenance::<u32>(lparam.cast_unsigned()) };
+      let mut pid = 0u32;
+      // SAFETY: Win32 window queries + posting Escape to our own process's
+      // visible `Zed::Window`.
+      unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         if pid != want_pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
+         }
+         let mut cls = [0u16; 32];
+         let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 32).cast_unsigned() as usize;
+         if cls
+            .get(..n)
+            .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+         {
+            // Scan code 0x01 for Escape: keydown lparam = 0x0001_0001, keyup = 0xC001_0001.
+            PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0x0001_0001);
+            PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0xC001_0001_u32.cast_signed() as isize);
+         }
       }
       1
    }

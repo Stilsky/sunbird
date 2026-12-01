@@ -45,20 +45,41 @@ type BannerRenderFn = unsafe extern "C" fn(
    cx: *mut c_void,
 ) -> *mut RawDiv;
 type ImgSetFitFn = unsafe extern "C" fn(*mut c_void, u8) -> *mut c_void;
-type IdNewFn = unsafe extern "C" fn(*mut u8, *const u64, *const u8, usize) -> *mut u8;
+type ImgFromUrlFn = unsafe extern "C" fn(*const u8, usize) -> *mut c_void;
 type ImgNewFn = unsafe extern "C" fn(*mut u8, *mut c_void, *const u8) -> *mut u8;
 type ImgIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
 
 const CURSOR_POINTING_HAND: u8 = 5;
 /// `gpui::ObjectFit::Contain`, so the full banner fits without cropping.
 const OBJECT_FIT_CONTAIN: u8 = 2;
+/// `gpui::ObjectFit::Cover`, so square/circular avatars fill their bounds.
+const OBJECT_FIT_COVER: u8 = 5;
 const MAX_IMG_SIZE: usize = 0x600;
 const MAX_PENDING_CLICKS: usize = 64;
+
+/// GPUI `ElementId::NamedChild` (`0x28` bytes, tag `5`) backed by a static
+/// `SharedString`, matching the exact layout `img_new` copies at `+0x2b8`.
+#[repr(C, align(8))]
+struct NamedElementId {
+   tag:  u64,
+   hash: u64,
+   name: gpui::SharedString,
+}
+
+impl NamedElementId {
+   const fn new(hash: u64, name: &'static str) -> Self {
+      Self {
+         tag: 5,
+         hash,
+         name: gpui::SharedString::from_static(name),
+      }
+   }
+}
 
 struct BannerSyms {
    orig_render:   BannerRenderFn,
    img_set_fit:   ImgSetFitFn,
-   id_new:        IdNewFn,
+   img_from_url:  Option<ImgFromUrlFn>,
    img_new:       ImgNewFn,
    img_into_any:  ImgIntoAnyFn,
    media_offset:  usize,
@@ -142,7 +163,9 @@ pub fn install(image: &Image<'static>) {
       BannerSyms {
          orig_render:   orig,
          img_set_fit:   std::mem::transmute::<usize, ImgSetFitFn>(found.img_set_fit),
-         id_new:        std::mem::transmute::<usize, IdNewFn>(found.id_new),
+         img_from_url:  found
+            .img_from_url
+            .map(|addr| std::mem::transmute::<usize, ImgFromUrlFn>(addr)),
          img_new:       std::mem::transmute::<usize, ImgNewFn>(found.img_new),
          img_into_any:  std::mem::transmute::<usize, ImgIntoAnyFn>(found.img_into_any),
          media_offset:  found.media_offset,
@@ -184,15 +207,49 @@ pub fn build_img_element(rc_img: usize) -> Option<RawAnyElement> {
       }
       strong.write(count + 1);
       let fitted = (syms.img_set_fit)(rc_ptr, OBJECT_FIT_CONTAIN);
-      let mut id = [0u8; 40];
-      let parent_id: u64 = 1;
-      let name = b"sunbird-view-banner";
-      (syms.id_new)(id.as_mut_ptr(), &raw const parent_id, name.as_ptr(), name.len());
+      let id = NamedElementId::new(1, "sunbird-view-banner");
       let mut img = [0u8; MAX_IMG_SIZE];
-      (syms.img_new)(img.as_mut_ptr(), fitted, id.as_ptr());
+      (syms.img_new)(img.as_mut_ptr(), fitted, (&raw const id).cast::<u8>());
       // `Img`'s `StyleRefinement` sits at offset 0 of the struct.
       gpui::style_raw(img.as_mut_ptr(), |s| {
          s.lengths(&s.at.size, W_FULL);
+      });
+      let mut any = MaybeUninit::<RawAnyElement>::uninit();
+      (syms.img_into_any)(any.as_mut_ptr(), img.as_mut_ptr());
+      Some(any.assume_init())
+   }
+}
+
+/// Builds a native GPUI `Img` `AnyElement` from a remote `https://` image URL
+/// with `ObjectFit::Cover`, sized to `size_px` with `radius_px` rounded corners.
+pub fn build_url_img_element(
+   url: &str,
+   id_seed: u64,
+   size_px: f32,
+   radius_px: f32,
+) -> Option<RawAnyElement> {
+   let syms = SYMS.get()?;
+   let img_from_url = syms.img_from_url?;
+   if !url.starts_with("https://") {
+      return None;
+   }
+   // SAFETY: runs on GPUI's UI thread; `img_from_url` clones the URL string
+   // into Discord's own `Rc<str>` and returns an owned `Rc<ImgData>` that
+   // `img_new` moves into GPUI's frame tree.
+   unsafe {
+      let rc_img = img_from_url(url.as_ptr(), url.len());
+      if rc_img.is_null() {
+         return None;
+      }
+      let fitted = (syms.img_set_fit)(rc_img, OBJECT_FIT_COVER);
+      let id = NamedElementId::new(id_seed, "sunbird-url-img");
+      let mut img = [0u8; MAX_IMG_SIZE];
+      (syms.img_new)(img.as_mut_ptr(), fitted, (&raw const id).cast::<u8>());
+      // `Img`'s `StyleRefinement` sits at offset 0 of the struct.
+      gpui::style_raw(img.as_mut_ptr(), |s| {
+         s.lengths(&s.at.size, gpui::gpui_px(size_px));
+         s.lengths(&s.at.corner_radii, gpui::gpui_px(radius_px));
+         s.float(s.at.flex_shrink, 0.0);
       });
       let mut any = MaybeUninit::<RawAnyElement>::uninit();
       (syms.img_into_any)(any.as_mut_ptr(), img.as_mut_ptr());

@@ -552,12 +552,13 @@ fn check(
             "profile banner",
             desktop::profile_banner(image).map(|b| {
                format!(
-                  "render {}, img_new {} ({:#x} B), into_any {}, fit {}, id {}, media +{:#x}",
+                  "render {}, img_new {} ({:#x} B), into_any {}, fit {}, from_url {:?}, id {}, media +{:#x}",
                   at(b.render),
                   at(b.img_new),
                   b.img_size,
                   at(b.img_into_any),
                   at(b.img_set_fit),
+                  b.img_from_url.map(at),
                   at(b.id_new),
                   b.media_offset,
                )
@@ -567,12 +568,11 @@ fn check(
             "profile modal",
             desktop::profile_modal(ix).map(|m| {
                format!(
-                  "modal {}, left {}, user_id +{:#x}, node_new {}, node_child {}",
-                  at(m.modal_render),
-                  at(m.left_pane),
+                  "note {} footer {} user_id +{:#x} variant +{:#x}",
+                  at(m.note_render),
+                  at(m.popout_footer),
                   m.user_id_offset,
-                  at(m.node_new),
-                  at(m.node_child),
+                  m.variant_offset,
                )
             }),
          );

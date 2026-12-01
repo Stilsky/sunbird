@@ -4602,6 +4602,9 @@ pub struct ProfileBanner {
    pub rc_img_offset: usize,
    /// Offset of `Rc<str>` banner URL inside `ProfileBanner`.
    pub url_offset:    usize,
+   /// `MediaImage::from_url(url_ptr: *const u8, url_len: usize) -> *mut c_void`
+   /// (`Rc<ImgData>`), used to render remote avatar URLs natively in GPUI.
+   pub img_from_url:  Option<usize>,
 }
 
 /// Locates `ProfileBanner::render` and its `Img` element helpers.
@@ -4694,6 +4697,7 @@ pub fn profile_banner(image: &Image<'_>) -> Found<ProfileBanner> {
          }) else {
             continue;
          };
+         let img_from_url = find_img_from_url(image, img_set_fit);
          found.push(ProfileBanner {
             render: func,
             img_set_fit,
@@ -4704,26 +4708,67 @@ pub fn profile_banner(image: &Image<'_>) -> Found<ProfileBanner> {
             media_offset,
             rc_img_offset: media_offset + 0x18,
             url_offset: media_offset + 0x20,
+            img_from_url,
          });
       }
    }
    one("profile banner", &found)
 }
 
-/// Full User Profile modal render, its left bio/note column (`Rc<Node>`), and
-/// the `Node::new` / `Node::child` builders used to append plugin sections.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct ProfileModal {
-   pub modal_render:   usize,
-   pub left_pane:      usize,
-   pub user_id_offset: usize,
-   pub node_new:       usize,
-   pub node_child:     usize,
+/// Finds the 2-arg `fn(url_ptr: *const u8, url_len: usize) -> Rc<ImgData>`
+/// (`0x148882c39`) by scanning callers of `img_set_fit` for `call rel32;
+/// mov rcx, rax; mov dl, imm8; call img_set_fit` and verifying the callee's
+/// 2-arg `&str` prologue (`mov r8, rdx; mov rdx, rcx`).
+fn find_img_from_url(image: &Image<'_>, img_set_fit: usize) -> Option<usize> {
+   let mut counts: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+   for (site, _) in call_sites(image, |t| t == img_set_fit) {
+      let Some(pre) = image.read(site.saturating_sub(10), 10) else {
+         continue;
+      };
+      // `E8 rel32` (5 B), `48 89 C1` (`mov rcx, rax`, 3 B), `B2 imm8` (`mov dl, fit`, 2 B).
+      if pre[0] == 0xE8 && pre[5..8] == [0x48, 0x89, 0xC1] && pre[8] == 0xB2 {
+         let rel = i32::from_le_bytes([pre[1], pre[2], pre[3], pre[4]]);
+         let target = (site - 10)
+            .wrapping_add(5)
+            .wrapping_add_signed(rel as isize);
+         if image.is_code(target)
+            && let Some(body) = image.read(target, 48)
+            // `mov r8, rdx; mov rdx, rcx` (`49 89 D0 48 89 CA`) distinguishes
+            // the 2-arg `&str` overload from the 1-arg `SharedString` overload.
+            && body.windows(6).any(|w| w == [0x49, 0x89, 0xD0, 0x48, 0x89, 0xCA])
+         {
+            *counts.entry(target).or_insert(0) += 1;
+         }
+      }
+   }
+   counts
+      .into_iter()
+      .filter(|&(_, n)| n >= 5)
+      .max_by_key(|&(_, n)| n)
+      .map(|(addr, _)| addr)
 }
 
-/// Locates Desktop Phoenix's full User Profile modal render and left-pane
-/// builder (`Member Since` + `Click to add a note`, called by the modal that
-/// loads `Mutual Friends`).
+/// GPUI User Profile renderers and `UserProfileView` field offsets.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProfileModal {
+   /// `fn(sret: *mut Option<Div>, self, flag, window, cx)` on Full User Profile
+   /// modal and profile sidebar.
+   pub note_render:    usize,
+   /// `fn(sret: *mut AnyElement, self, state, window, cx)` on `UserProfileView`,
+   /// which builds the compact popout footer (`Message @...`) right under Game
+   /// Collection and Activity.
+   pub popout_footer:  usize,
+   /// Byte offset of `user_id: u64` inside `UserProfileView` (`self`).
+   pub user_id_offset: usize,
+   /// Byte offset of the profile surface variant (`u8`: `1` = Full Modal) inside
+   /// `UserProfileView` (`self`).
+   pub variant_offset: usize,
+}
+
+/// Locates Desktop Phoenix's GPUI User Profile Note renderer, compact popout
+/// footer renderer, and the `user_id` / surface variant offsets on
+/// `UserProfileView`.
+#[expect(clippy::too_many_lines, reason = "cross-checks both GPUI profile renderers")]
 pub fn profile_modal(ix: &crate::index::Index<'_>) -> Found<ProfileModal> {
    use crate::index::Op;
 
@@ -4732,82 +4777,128 @@ pub fn profile_modal(ix: &crate::index::Index<'_>) -> Found<ProfileModal> {
       .into_iter()
       .map(|f| f.start)
       .collect();
-   let mutual_friends: std::collections::HashSet<usize> = ix
-      .literal(b"Mutual Friends")
-      .into_iter()
-      .map(|f| f.start)
-      .collect();
 
-   let mut found = Vec::new();
-   for left in ix.literal(b"Click to add a note") {
-      if !member_since.contains(&left.start) {
+   let mut note_candidates = Vec::new();
+   for helper in ix.literal(b"Click to add a note") {
+      if member_since.contains(&helper.start) {
          continue;
       }
-      for modal in left.callers() {
-         if !mutual_friends.contains(&modal.start) {
-            continue;
-         }
-         if found
-            .iter()
-            .any(|p: &ProfileModal| p.modal_render == modal.start && p.left_pane == left.start)
-         {
-            continue;
-         }
-         let steps = modal.steps();
-         let head = &steps[..steps.len().min(64)];
-         let Some(arg0) = ix.isa.arg(0) else {
-            continue;
-         };
-         let mut copies = vec![arg0];
-         let mut user_id_offset = None;
-         let mut saw_branch = false;
-         let mut node_new = None;
-         for step in head {
-            match step.op {
-               Op::Branch { .. } => saw_branch = true,
-               Op::Call(target) if saw_branch && node_new.is_none() => {
-                  node_new = Some(target);
-               },
-               Op::Move { dst, src } if copies.contains(&src) => copies.push(dst),
-               Op::Load {
-                  base,
-                  offset,
-                  size: 8,
-                  ..
-               } if user_id_offset.is_none()
-                  && copies.contains(&base)
-                  && (0x08..0x40).contains(&offset) =>
-               {
-                  user_id_offset = usize::try_from(offset).ok();
-               },
-               _ => {},
-            }
-         }
-         let node_child = steps.iter().enumerate().find_map(|(at, step)| {
-            if step.op != Op::Call(left.start) {
-               return None;
-            }
-            steps[at + 1..].iter().take(12).find_map(|next| {
-               match next.op {
-                  Op::Call(target) => Some(target),
-                  _ => None,
-               }
-            })
-         });
-         if let (Some(user_id_offset), Some(node_new), Some(node_child)) =
-            (user_id_offset, node_new, node_child)
-         {
-            found.push(ProfileModal {
-               modal_render: modal.start,
-               left_pane: left.start,
-               user_id_offset,
-               node_new,
-               node_child,
-            });
+      for caller in helper.callers() {
+         if !note_candidates.contains(&caller.start) {
+            note_candidates.push(caller.start);
          }
       }
    }
-   one("profile modal", &found)
+   let note_render = one("profile note renderer", &note_candidates)?;
+   let note_fn = ix.func(note_render)?;
+
+   let full_modals: Vec<usize> = note_fn
+      .callers()
+      .into_iter()
+      .filter(|f| member_since.contains(&f.start))
+      .map(|f| f.start)
+      .collect();
+   let full_modal = one("profile full modal renderer", &full_modals)?;
+   let view_render = ix.func(full_modal)?.callers().one("profile view renderer")?;
+
+   let view_calls: std::collections::HashSet<usize> = view_render.calls().into_iter().collect();
+   let footer_candidates: Vec<usize> = ix
+      .literal(b"Message @")
+      .into_iter()
+      .filter(|f| view_calls.contains(&f.start))
+      .map(|f| f.start)
+      .collect();
+   let popout_footer = one("profile popout footer renderer", &footer_candidates)?;
+   let footer_fn = ix.func(popout_footer)?;
+
+   let self_arg = ix
+      .isa
+      .slot_arg(0)
+      .ok_or("profile modal: missing self argument register")?;
+
+   let scan_self = |steps: &[crate::index::Step]| -> (Option<usize>, Option<usize>) {
+      let mut self_mask: u32 = 1u32 << self_arg;
+      let mut variant = None;
+      let mut user_id = None;
+      for step in steps {
+         match step.op {
+            Op::Move { dst, src } => {
+               if (self_mask & (1u32 << src)) != 0 {
+                  self_mask |= 1u32 << dst;
+               } else {
+                  self_mask &= !(1u32 << dst);
+               }
+            },
+            Op::CmpMem {
+               base,
+               offset,
+               size: 1,
+               value: 0,
+            } if variant.is_none() && offset > 0 && (self_mask & (1u32 << base)) != 0 => {
+               variant = usize::try_from(offset).ok();
+            },
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size,
+            } => {
+               if (self_mask & (1u32 << base)) != 0 && offset > 0 {
+                  if size == 1 && variant.is_none() {
+                     variant = usize::try_from(offset).ok();
+                  } else if size == 8 && user_id.is_none() {
+                     user_id = usize::try_from(offset).ok();
+                  }
+               }
+               self_mask &= !(1u32 << reg);
+            },
+            Op::Offset { reg, .. } | Op::Addr { reg, .. } | Op::Imm { reg, .. } => {
+               self_mask &= !(1u32 << reg);
+            },
+            Op::Call { .. } => {
+               // Ignore prologue `__chkstk` before `self` is saved into a
+               // callee-saved register: `__chkstk` preserves all arg regs.
+               if self_mask != (1u32 << self_arg) {
+                  self_mask &= !ix.isa.caller_saved();
+               }
+            },
+            _ => {},
+         }
+         if variant.is_some() && user_id.is_some() {
+            break;
+         }
+      }
+      (variant, user_id)
+   };
+
+   let (view_variant, view_uid) = scan_self(&view_render.head(80));
+   let (foot_variant, foot_uid) = scan_self(&footer_fn.head(80));
+
+   let variant_offset = match (view_variant, foot_variant) {
+      (Some(a), Some(b)) if a == b => a,
+      (Some(a), Some(b)) => {
+         return Err(format!(
+            "profile modal: variant offset mismatch ({a:#x} vs {b:#x})"
+         ));
+      },
+      _ => return Err("profile modal: variant offset not found".to_owned()),
+   };
+   let user_id_offset = match (view_uid, foot_uid) {
+      (Some(a), Some(b)) if a == b => a,
+      (Some(a), Some(b)) => {
+         return Err(format!(
+            "profile modal: user_id offset mismatch ({a:#x} vs {b:#x})"
+         ));
+      },
+      _ => return Err("profile modal: user_id offset not found".to_owned()),
+   };
+
+   Ok(ProfileModal {
+      note_render,
+      popout_footer,
+      user_id_offset,
+      variant_offset,
+   })
 }
 
 #[cfg(test)]

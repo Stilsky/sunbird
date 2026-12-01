@@ -364,6 +364,9 @@ enum ActiveModal {
       url:    String,
       rc_img: usize,
    },
+   Reviews {
+      user_id: u64,
+   },
 }
 
 /// The active modal copied out of the state lock for one render pass. A choose
@@ -375,6 +378,9 @@ enum Snapshot {
    Image {
       url:    String,
       rc_img: usize,
+   },
+   Reviews {
+      user_id: u64,
    },
 }
 
@@ -810,6 +816,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
          url:    url.clone(),
          rc_img: *rc_img,
       },
+      ActiveModal::Reviews { user_id } => Snapshot::Reviews { user_id: *user_id },
    }
 }
 
@@ -1806,6 +1813,12 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
 pub fn open_image(url: String, rc_img: usize) {
    resolve_pending_choice();
    set_active(ActiveModal::Image { url, rc_img });
+}
+
+/// Opens the native `ReviewDB` reviews modal for `user_id`.
+pub fn open_reviews(user_id: u64) {
+   resolve_pending_choice();
+   set_active(ActiveModal::Reviews { user_id });
 }
 
 /// Closes an open modal cleanly.
@@ -3316,6 +3329,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             footer.push(btn);
          }
          ("Profile Banner".to_owned(), None, 3, body, footer)
+      },
+      Snapshot::Reviews { user_id } => {
+         let (title, body) = crate::profile::build_reviews_modal(user_id);
+         (title, None, 3, body, Vec::new())
       },
       Snapshot::CodeEditor(ed) => {
          let mut body = gpui::v_stack(10.0);

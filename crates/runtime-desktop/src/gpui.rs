@@ -1229,58 +1229,520 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    Builder { sym }.push_any(parent, child)
 }
 
-/// Builds an empty GPUI `AnyElement` (`div().into_any()`).
-pub fn empty_any() -> Option<RawAnyElement> {
-   let sym = SYMBOLS.get()?;
-   let b = Builder { sym };
-   let mut out = RawAnyElement([0; layout::ANY_ELEMENT]);
-   b.write_any(b.v_stack(0.0), &raw mut out);
-   Some(out)
+/// Crisp vector icons for the `ReviewDB` modal (system check, vote chevrons,
+/// context menu dots, and composer smiley).
+const REVIEW_CHECK_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>"#;
+const REVIEW_UP_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 15l-6-6-6 6"/></svg>"#;
+const REVIEW_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>"#;
+const REVIEW_MORE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>"#;
+const REVIEW_SMILE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c.9 1.3 2.1 2 3.5 2s2.6-.7 3.5-2"/><circle cx="9" cy="10" r="1" fill="currentColor"/><circle cx="15" cy="10" r="1" fill="currentColor"/></svg>"#;
+
+const AVATAR_PALETTE: [u32; 8] = [
+   0xFF58_65F2, // Blurple
+   0xFF3B_A55C, // Green
+   0xFFFA_A61A, // Amber
+   0xFFEB_459E, // Fuchsia
+   0xFFED_4245, // Red
+   0xFF00_A8FC, // Sky
+   0xFF9B_59B6, // Purple
+   0xFF1A_BC9C, // Teal
+];
+
+fn avatar_color(name: &str) -> [f32; 4] {
+   let hash = name.bytes().fold(0x811C_9DC5u32, |acc, byte| {
+      acc.wrapping_mul(0x0100_0193) ^ u32::from(byte)
+   });
+   argb_to_hsla(AVATAR_PALETTE[(hash as usize) % AVATAR_PALETTE.len()])
 }
 
-/// Builds the native GPUI section appended under Note in the full User Profile
-/// modal for registered `phoenix.ui.addProfileTab` plugins (such as `ReviewDB`).
-pub fn build_profile_tabs_section(
-   tabs: &[(u64, String)],
-   click_vtbl: &'static RcFnVtbl,
-   make_token: impl Fn(u64) -> u64,
-) -> Option<RawAnyElement> {
-   if tabs.is_empty() {
-      return None;
+fn avatar_initial(name: &str) -> String {
+   name
+      .chars()
+      .find(|ch| ch.is_alphanumeric())
+      .map_or_else(|| "?".to_owned(), |ch| ch.to_uppercase().to_string())
+}
+
+fn review_avatar_tile(
+   b: &Builder,
+   name: &str,
+   avatar: Option<&str>,
+   id_seed: u64,
+   size_px: f32,
+   radius_px: f32,
+   is_system: bool,
+) -> RawDiv {
+   const ALIGN_CENTER: u8 = 4;
+   const JUSTIFY_CENTER: u8 = 4;
+   let font_px = (size_px * 0.42).round();
+
+   if !is_system
+      && let Some(url) = avatar
+      && let Some(mut img_any) =
+         crate::view_icons::build_url_img_element(url, id_seed, size_px, radius_px)
+   {
+      let mut frame = chain(b.sym.div_flex, b.raw_div());
+      let bg = crate::mana_theme::color_to_hsla(
+         crate::mana_theme::sunbird_palette().bg_code,
+         Some(0.6),
+      );
+      b.style_div(&mut frame, |s| {
+         s.solid_background(bg);
+         s.lengths(&s.at.size, gpui_px(size_px));
+         s.lengths(&s.at.corner_radii, gpui_px(radius_px));
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      if b.push_any(&mut frame, &mut img_any) {
+         return frame;
+      }
    }
+
+   let mut tile = chain(b.sym.div_flex, b.raw_div());
+   let bg = if is_system {
+      argb_to_hsla(0xFF0E_5C1F)
+   } else {
+      avatar_color(name)
+   };
+   let white = argb_to_hsla(0xFFFF_FFFF);
+   b.style_div(&mut tile, |s| {
+      s.solid_background(bg);
+      s.lengths(&s.at.size, gpui_px(size_px));
+      s.lengths(&s.at.corner_radii, gpui_px(radius_px));
+      s.set(s.at.align_items, ALIGN_CENTER);
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
+      s.float(s.at.flex_shrink, 0.0);
+      if is_system {
+         s.hsla(s.at.border_color, argb_to_hsla(0xFF2D_C770));
+         s.lengths(&s.at.border_widths, gpui_px(2.0));
+      }
+   });
+   if is_system
+      && let (Some(svgs), Some(path)) = (SVG.get(), crate::icons::register(REVIEW_CHECK_SVG))
+   {
+      let mut check = svg_icon(b, svgs, path, gpui_px(size_px * 0.52), white);
+      let _ = b.push_any(&mut tile, &mut check);
+      return tile;
+   }
+   let initial = if is_system {
+      "!".to_owned()
+   } else {
+      avatar_initial(name)
+   };
+   if let Some(lbl) = b.text_line_weighted(&initial, white, font_px, Some(700.0)) {
+      tile = b.push_div(tile, lbl);
+   }
+   tile
+}
+
+/// Builds the compact clickable `User Reviews` card shown in the profile popout
+/// (matching Discord's `Game Collection` card and Vencord's `ReviewDB` preview).
+#[cfg(x86_desktop)]
+pub fn build_reviews_popout_card(
+   user_id: u64,
+   blocks: Option<&[crate::profile::InlineBlock]>,
+   open_vtbl: &'static RcFnVtbl,
+) -> Option<RawDiv> {
+   use crate::profile::InlineBlock;
+
+   const ALIGN_CENTER: u8 = 4;
+   const JUSTIFY_CENTER: u8 = 4;
+
    let sym = SYMBOLS.get()?;
    let b = Builder { sym };
-   let mut root = b.v_stack(8.0);
-   b.style_div(&mut root, |s| {
-      let [top, ..] = s.at.padding;
-      s.length(top, gpui_px(12.0));
-   });
-   root = b.push_div(root, b.divider());
+   let pal = crate::mana_theme::sunbird_palette();
+   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
+   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   // Match Discord's `Game Collection` popout card 1:1: 40px height, 8px radius,
+   // 8px horizontal padding, 24px preview tiles, regular 12.5px text, and a
+   // translucent borderless surface that adapts to custom Nitro profile themes.
+   let light_theme = text_color[2] < 0.5;
+   let card_bg = if light_theme {
+      [0.0, 0.0, 0.0, 0.07]
+   } else {
+      [0.0, 0.0, 1.0, 0.09]
+   };
+   let tile_bg = if light_theme {
+      [0.0, 0.0, 0.0, 0.11]
+   } else {
+      [0.0, 0.0, 1.0, 0.12]
+   };
 
-   let mut row = b.h_row(8.0, false);
-   for (tab_id, title) in tabs {
-      let token = make_token(*tab_id);
-      let Some(rc_ptr) = alloc_rc_u64(token) else {
-         continue;
-      };
-      let mut btn = new_button(
-         sym,
-         &format!("sunbird-profile-tab-{tab_id}"),
-         title,
-         BtnVariant::Secondary,
-         BtnSize::Small,
-         click_vtbl,
-         rc_ptr,
-      );
-      let mut next = RawDiv::zeroed();
-      // SAFETY: appends native Mana `Button` directly into `row`.
-      unsafe { (sym.div_child_button)(&raw mut next, &raw mut row, &raw mut btn) };
-      row = next;
+   let mut card = b.h_row(8.0, true);
+   b.style_div(&mut card, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.length(s.at.size[1], gpui_px(40.0));
+      s.solid_background(card_bg);
+      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      let [_, right, _, left] = s.at.padding;
+      s.length(left, gpui_px(8.0));
+      s.length(right, gpui_px(8.0));
+      s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+   });
+   crate::modal::listen_mouse_down(
+      &mut card,
+      ptr::without_provenance_mut(usize::try_from(user_id).unwrap_or(0)),
+      open_vtbl,
+   );
+
+   if let Some(title) = b.text_line("User Reviews", text_color, 12.5) {
+      card = b.push_div(card, title);
    }
-   root = b.push_div(root, row);
-   let mut out = RawAnyElement([0; layout::ANY_ELEMENT]);
-   b.write_any(root, &raw mut out);
-   Some(out)
+
+   let Some(blocks) = blocks else {
+      if let Some(dots) = b.text_line("...", muted_color, 12.0) {
+         card = b.push_div(card, dots);
+      }
+      return Some(card);
+   };
+
+   let reviewers: Vec<(&str, Option<&str>)> = blocks
+      .iter()
+      .filter_map(|blk| match blk {
+         InlineBlock::Entry {
+            avatar,
+            title,
+            side,
+            ..
+         } if !side.is_empty() => Some((title.as_str(), avatar.as_deref())),
+         _ => None,
+      })
+      .collect();
+
+   if reviewers.is_empty() {
+      if let Some(empty) = b.text_line("0", muted_color, 12.5) {
+         card = b.push_div(card, empty);
+      }
+      return Some(card);
+   }
+
+   let mut strip = b.h_row(4.0, false);
+   for (idx, &(name, avatar)) in reviewers.iter().take(3).enumerate() {
+      let seed = user_id.wrapping_mul(31).wrapping_add(idx as u64 + 1);
+      let tile = review_avatar_tile(&b, name, avatar, seed, 24.0, 5.0, false);
+      strip = b.push_div(strip, tile);
+   }
+   if reviewers.len() > 3 {
+      let mut extra = chain(sym.div_flex, b.raw_div());
+      b.style_div(&mut extra, |s| {
+         s.solid_background(tile_bg);
+         s.lengths(&s.at.size, gpui_px(24.0));
+         s.lengths(&s.at.corner_radii, gpui_px(5.0));
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      let label = format!("+{}", reviewers.len() - 3);
+      if let Some(lbl) = b.text_line_weighted(&label, text_color, 11.0, Some(600.0)) {
+         extra = b.push_div(extra, lbl);
+      }
+      strip = b.push_div(strip, extra);
+   }
+   card = b.push_div(card, strip);
+   Some(card)
+}
+
+/// Builds the native `ReviewDB` modal body (matching Vencord's Reviews modal:
+/// flat rows with circular avatars, `SYSTEM` pill, compact vote chevrons, and
+/// a bottom review composer bar).
+#[expect(clippy::too_many_lines, reason = "renders each ReviewDB modal element cleanly")]
+pub fn build_reviews_modal_body(
+   blocks: Option<&[crate::profile::InlineBlock]>,
+   action_vtbl: &'static RcFnVtbl,
+) -> Option<RawDiv> {
+   use crate::profile::InlineBlock;
+
+   const ALIGN_START: u8 = 2;
+   const ALIGN_CENTER: u8 = 4;
+   const JUSTIFY_CENTER: u8 = 4;
+   const JUSTIFY_SPACE_BETWEEN: u8 = 6;
+
+   let sym = SYMBOLS.get()?;
+   let b = Builder { sym };
+   let pal = crate::mana_theme::sunbird_palette();
+   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
+   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   let border_color = crate::mana_theme::color_to_hsla(pal.border, Some(0.32));
+   let input_bg = crate::mana_theme::color_to_hsla(pal.bg_code, Some(0.95));
+   let positive_hsla = argb_to_hsla(0xFF3B_A55C);
+   let danger_hsla = argb_to_hsla(0xFFED_4245);
+   let blurple_hsla = argb_to_hsla(0xFF58_65F2);
+   let white_hsla = argb_to_hsla(0xFFFF_FFFF);
+
+   let mut root = b.v_stack(14.0);
+   b.style_div(&mut root, |s| s.length(s.at.size[0], W_FULL));
+
+   let Some(blocks) = blocks else {
+      if let Some(loading) = b.text_line("Loading reviews...", muted_color, 13.5) {
+         root = b.push_div(root, loading);
+      }
+      return Some(root);
+   };
+
+   let make_icon_click = |svg_src: &str,
+                          fallback: &str,
+                          w_px: f32,
+                          h_px: f32,
+                          icon_px: f32,
+                          color: [f32; 4],
+                          action_id: u64|
+    -> RawDiv {
+      let mut hit = chain(sym.div_flex, b.raw_div());
+      b.style_div(&mut hit, |s| {
+         s.length(s.at.size[0], gpui_px(w_px));
+         s.length(s.at.size[1], gpui_px(h_px));
+         s.set(s.at.align_items, ALIGN_CENTER);
+         s.set(s.at.justify_content, JUSTIFY_CENTER);
+         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+      });
+      crate::modal::listen_mouse_down(
+         &mut hit,
+         ptr::without_provenance_mut(usize::try_from(action_id).unwrap_or(0)),
+         action_vtbl,
+      );
+      if let (Some(svgs), Some(path)) = (SVG.get(), crate::icons::register(svg_src)) {
+         let mut icon = svg_icon(&b, svgs, path, gpui_px(icon_px), color);
+         let _ = b.push_any(&mut hit, &mut icon);
+      } else if let Some(lbl) = b.text_line(fallback, color, 11.0) {
+         hit = b.push_div(hit, lbl);
+      }
+      hit
+   };
+
+   let mut composer: Option<(String, u64)> = None;
+   let mut pager_row: Option<RawDiv> = None;
+
+   for (block_idx, block) in blocks.iter().enumerate() {
+      match block {
+         InlineBlock::Header { .. } => {},
+         InlineBlock::Text { text, color } => {
+            if text.is_empty() || text.starts_with("Hold a review") {
+               continue;
+            }
+            let hsla = color.map_or(muted_color, argb_to_hsla);
+            if let Some(line) = b.text_line(text, hsla, 13.0) {
+               root = b.push_div(root, line);
+            }
+         },
+         InlineBlock::Input {
+            placeholder,
+            action_id,
+         } => {
+            let label = if placeholder.is_empty() {
+               "Write a review".to_owned()
+            } else {
+               placeholder.clone()
+            };
+            composer = Some((label, *action_id));
+         },
+         InlineBlock::Buttons { buttons } => {
+            if buttons.len() == 1
+               && let Some(act) = buttons.first()
+               && let Some(action_id) = act.action_id
+               && (act.label.contains("authorize") || act.label.contains("Log in"))
+            {
+               composer = Some((act.label.clone(), action_id));
+               continue;
+            }
+            let mut row = b.h_row(8.0, false);
+            for act in buttons {
+               if let Some(action_id) = act.action_id {
+                  let mut pill = chain(sym.div_flex, b.raw_div());
+                  b.style_div(&mut pill, |s| {
+                     s.solid_background(input_bg);
+                     s.hsla(s.at.border_color, border_color);
+                     s.lengths(&s.at.border_widths, gpui_px(1.0));
+                     s.lengths(&s.at.corner_radii, gpui_px(6.0));
+                     let [t, r, bt, l] = s.at.padding;
+                     s.length(t, gpui_px(6.0));
+                     s.length(bt, gpui_px(6.0));
+                     s.length(l, gpui_px(12.0));
+                     s.length(r, gpui_px(12.0));
+                     s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+                  });
+                  crate::modal::listen_mouse_down(
+                     &mut pill,
+                     ptr::without_provenance_mut(usize::try_from(action_id).unwrap_or(0)),
+                     action_vtbl,
+                  );
+                  if let Some(lbl) = b.text_line_weighted(&act.label, text_color, 12.5, Some(500.0))
+                  {
+                     pill = b.push_div(pill, lbl);
+                  }
+                  row = b.push_div(row, pill);
+               }
+            }
+            pager_row = Some(row);
+         },
+         InlineBlock::Entry {
+            avatar,
+            title,
+            subtitle,
+            text,
+            side,
+            more,
+         } => {
+            let is_system = side.is_empty();
+
+            let mut row = chain(sym.div_flex, b.raw_div());
+            b.style_div(&mut row, |s| {
+               s.length(s.at.size[0], W_FULL);
+               s.lengths(&s.at.gap, gpui_px(12.0));
+               s.set(s.at.align_items, ALIGN_START);
+               s.set(s.at.justify_content, JUSTIFY_SPACE_BETWEEN);
+            });
+
+            let mut left = chain(sym.div_flex, b.raw_div());
+            b.style_div(&mut left, |s| {
+               s.lengths(&s.at.gap, gpui_px(12.0));
+               s.set(s.at.align_items, ALIGN_START);
+               s.float(s.at.flex_shrink, 1.0);
+            });
+            let seed = 0x5245_5600_0000_0000u64 ^ (block_idx as u64 + 1);
+            let av = review_avatar_tile(&b, title, avatar.as_deref(), seed, 40.0, 20.0, is_system);
+            left = b.push_div(left, av);
+
+            let mut content = b.v_stack(2.0);
+            b.style_div(&mut content, |s| s.float(s.at.flex_shrink, 1.0));
+
+            let mut meta = b.h_row(6.0, false);
+            if let Some(author) = b.text_line_weighted(title, muted_color, 13.5, Some(500.0)) {
+               meta = b.push_div(meta, author);
+            }
+            if is_system {
+               let mut pill = chain(sym.div_flex, b.raw_div());
+               b.style_div(&mut pill, |s| {
+                  s.solid_background(blurple_hsla);
+                  s.lengths(&s.at.corner_radii, gpui_px(4.0));
+                  let [t, r, bt, l] = s.at.padding;
+                  s.length(t, gpui_px(1.0));
+                  s.length(bt, gpui_px(1.0));
+                  s.length(l, gpui_px(5.0));
+                  s.length(r, gpui_px(5.0));
+                  s.set(s.at.align_items, ALIGN_CENTER);
+                  s.set(s.at.justify_content, JUSTIFY_CENTER);
+               });
+               if let Some(sys) = b.text_line_weighted("SYSTEM", white_hsla, 10.0, Some(700.0)) {
+                  pill = b.push_div(pill, sys);
+               }
+               meta = b.push_div(meta, pill);
+            }
+            if let Some(sub) = subtitle
+               && !sub.is_empty()
+               && let Some(date) = b.text_line(sub, muted_color, 11.5)
+            {
+               meta = b.push_div(meta, date);
+            }
+            content = b.push_div(content, meta);
+
+            if !text.is_empty() {
+               for line in text.lines() {
+                  if let Some(body_line) = b.text_line(line, text_color, 14.0) {
+                     content = b.push_div(content, body_line);
+                  }
+               }
+            }
+            left = b.push_div(left, content);
+            row = b.push_div(row, left);
+
+            if !side.is_empty() || more.is_some() {
+               let mut right = b.h_row(6.0, false);
+               b.style_div(&mut right, |s| s.float(s.at.flex_shrink, 0.0));
+
+               let score_act = side.iter().find(|act| act.action_id.is_none());
+               let vote_acts: Vec<_> = side.iter().filter(|act| act.action_id.is_some()).collect();
+
+               if let Some(score) = score_act {
+                  let val = score.label.trim().parse::<i64>().unwrap_or(0);
+                  let score_hsla = match val.cmp(&0) {
+                     std::cmp::Ordering::Greater => positive_hsla,
+                     std::cmp::Ordering::Less => danger_hsla,
+                     std::cmp::Ordering::Equal => muted_color,
+                  };
+                  if let Some(lbl) =
+                     b.text_line_weighted(&score.label, score_hsla, 13.5, Some(600.0))
+                  {
+                     right = b.push_div(right, lbl);
+                  }
+               }
+
+               if !vote_acts.is_empty() {
+                  let mut arrows = b.v_stack(0.0);
+                  b.style_div(&mut arrows, |s| s.set(s.at.align_items, ALIGN_CENTER));
+                  if let Some(up) = vote_acts.first()
+                     && let Some(id) = up.action_id
+                  {
+                     let col = up.color.map_or(muted_color, argb_to_hsla);
+                     arrows = b.push_div(
+                        arrows,
+                        make_icon_click(REVIEW_UP_SVG, "^", 20.0, 15.0, 14.0, col, id),
+                     );
+                  }
+                  if let Some(down) = vote_acts.get(1)
+                     && let Some(id) = down.action_id
+                  {
+                     let col = down.color.map_or(muted_color, argb_to_hsla);
+                     arrows = b.push_div(
+                        arrows,
+                        make_icon_click(REVIEW_DOWN_SVG, "v", 20.0, 15.0, 14.0, col, id),
+                     );
+                  }
+                  right = b.push_div(right, arrows);
+               }
+
+               if let Some(more_id) = more {
+                  right = b.push_div(
+                     right,
+                     make_icon_click(REVIEW_MORE_SVG, "...", 20.0, 24.0, 14.0, muted_color, *more_id),
+                  );
+               }
+               row = b.push_div(row, right);
+            }
+
+            root = b.push_div(root, row);
+         },
+      }
+   }
+
+   if let Some(pager) = pager_row {
+      root = b.push_div(root, pager);
+   }
+
+   if let Some((placeholder, action_id)) = composer {
+      let mut bar_wrap = b.v_stack(0.0);
+      b.style_div(&mut bar_wrap, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.length(s.at.padding[0], gpui_px(6.0));
+      });
+      let mut bar = b.h_row(8.0, true);
+      b.style_div(&mut bar, |s| {
+         s.length(s.at.size[0], W_FULL);
+         s.solid_background(input_bg);
+         s.hsla(s.at.border_color, border_color);
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.lengths(&s.at.corner_radii, gpui_px(8.0));
+         let [t, r, bt, l] = s.at.padding;
+         s.length(t, gpui_px(11.0));
+         s.length(bt, gpui_px(11.0));
+         s.length(l, gpui_px(14.0));
+         s.length(r, gpui_px(14.0));
+         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+      });
+      crate::modal::listen_mouse_down(
+         &mut bar,
+         ptr::without_provenance_mut(usize::try_from(action_id).unwrap_or(0)),
+         action_vtbl,
+      );
+      if let Some(ph) = b.text_line(&placeholder, muted_color, 13.5) {
+         bar = b.push_div(bar, ph);
+      }
+      if let (Some(svgs), Some(path)) = (SVG.get(), crate::icons::register(REVIEW_SMILE_SVG)) {
+         let mut smile = svg_icon(&b, svgs, path, gpui_px(20.0), muted_color);
+         let _ = b.push_any(&mut bar, &mut smile);
+      }
+      bar_wrap = b.push_div(bar_wrap, bar);
+      root = b.push_div(root, bar_wrap);
+   }
+
+   Some(root)
 }
 
 pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
