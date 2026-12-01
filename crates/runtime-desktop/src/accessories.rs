@@ -111,7 +111,7 @@ static ORIG_OPT_DELETE: [OnceLock<OptimisticDeleteFn>; MAX_DELETES] =
    [const { OnceLock::new() }; MAX_DELETES];
 static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
-static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static BODY_COLORS: OnceLock<Vec<usize>> = OnceLock::new();
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
@@ -342,13 +342,13 @@ fn install_body_tint(
          return;
       },
    };
-   let BodyColors::Block(colors_off) = body.colors else {
-      log::warn!("desktop accessories: body picks its colors one by one, skipping body tint");
-      return;
+   let color_offsets = match body.colors {
+      BodyColors::Block(colors_off) => vec![colors_off, colors_off + ROW_COLORS_MUTED_DELTA],
+      BodyColors::Picks(offsets) => offsets,
    };
    let (body_fn, msg_id_off) = (body.func, body.message_id);
    BODY_MSG_ID_OFFSET.store(msg_id_off, Ordering::Release);
-   ROW_COLORS_OFFSET.store(colors_off, Ordering::Release);
+   let _ = BODY_COLORS.set(color_offsets.clone());
 
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `build_body_detour` matches `build_message_body`'s verified 6-argument
@@ -366,7 +366,8 @@ fn install_body_tint(
    let _ = ORIG_BUILD_BODY.set(orig);
    log::info!(
       "desktop accessories: hooked message body tint @ {body_fn:#x} (msg_id +{msg_id_off:#x}, \
-       row_colors +{colors_off:#x})"
+       {} color slots)",
+      color_offsets.len()
    );
 }
 
@@ -380,6 +381,10 @@ unsafe extern "C" fn build_body_detour(
 ) -> *mut c_void {
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
+   };
+   let Some(colors) = BODY_COLORS.get() else {
+      // SAFETY: forwards all arguments verbatim to the original body builder.
+      return unsafe { orig(msg, config, a2, a3, s0, s1) };
    };
    if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 || msg.is_null() || config.is_null() {
       // SAFETY: forwards all arguments verbatim to the original body builder.
@@ -399,21 +404,22 @@ unsafe extern "C" fn build_body_detour(
    };
 
    let rgba = argb_to_rgba(argb);
-   let base_off = ROW_COLORS_OFFSET.load(Ordering::Relaxed);
+   let base = config.cast::<u8>();
    // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
-   // we temporarily override the two POD `u32` `0xRRGGBBAA` body text color
-   // slots (`row_colors + 0x00` default and `+ 0x34` pending/muted) and restore
-   // them on return.
+   // we temporarily override its POD `u32` `0xRRGGBBAA` body text color slots
+   // decoded by `message::message_body` and restore them on return.
    unsafe {
-      let default_ptr = config.cast::<u8>().add(base_off);
-      let muted_ptr = config.cast::<u8>().add(base_off + ROW_COLORS_MUTED_DELTA);
-      let saved_default = default_ptr.cast::<u32>().read_unaligned();
-      let saved_muted = muted_ptr.cast::<u32>().read_unaligned();
-      default_ptr.cast::<u32>().write_unaligned(rgba);
-      muted_ptr.cast::<u32>().write_unaligned(rgba);
+      let saved: Vec<u32> = colors
+         .iter()
+         .map(|&at| base.add(at).cast::<u32>().read_unaligned())
+         .collect();
+      for &at in colors {
+         base.add(at).cast::<u32>().write_unaligned(rgba);
+      }
       let out = orig(msg, config, a2, a3, s0, s1);
-      default_ptr.cast::<u32>().write_unaligned(saved_default);
-      muted_ptr.cast::<u32>().write_unaligned(saved_muted);
+      for (&at, color) in colors.iter().zip(saved) {
+         base.add(at).cast::<u32>().write_unaligned(color);
+      }
       out
    }
 }
@@ -502,12 +508,12 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
          .and_then(|handler| settings::optimistic_delete(ix, handler))
    })
    .map(|found| {
-         if crate::X86_CODE {
-            vec![found.sibling]
-         } else {
-            found.deletes
-         }
-      });
+      let mut funcs = found.deletes;
+      if crate::X86_CODE && !funcs.contains(&found.sibling) {
+         funcs.push(found.sibling);
+      }
+      funcs
+   });
    let funcs = match found {
       Ok(funcs) => funcs,
       Err(err) => {
@@ -533,12 +539,12 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
    }
 }
 
-/// The client's own message deletes, one detour and original each; arm64
-/// Discord has two.
-const MAX_DELETES: usize = 2;
+/// The client's own message deletes, one detour and original each.
+const MAX_DELETES: usize = 3;
 const DETOURS: [OptimisticDeleteFn; MAX_DELETES] = [
    optimistic_delete_detour::<0>,
    optimistic_delete_detour::<1>,
+   optimistic_delete_detour::<2>,
 ];
 
 unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
@@ -559,6 +565,7 @@ unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
             })
             .unwrap_or(false)
          {
+            crate::modal::force_redraw();
             return 0;
          }
       }

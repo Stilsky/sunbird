@@ -227,7 +227,50 @@ const history = phoenix.ui.addMessageAccessory({
 const deleted = phoenix.ui.addMessageAccessory({
   render({ messageId }) {
     const at = seen.get(messageId)?.deletedAt;
-    return at === undefined ? null : { text: `Deleted · ${clock(at)}`, color: RED, tint: RED };
+    return at === undefined ? null : { text: "", tint: RED };
+  },
+});
+
+const clearing = new Set<string>();
+
+phoenix.ui.addMessageAction({
+  label: "Remove Message",
+  icon: "res://ic_mana_trash",
+  danger: true,
+  replace: "delete",
+  visible: (ctx) => !!ctx.message && seen.get(ctx.message.id)?.deletedAt !== undefined,
+  onPress(ctx) {
+    const message = ctx.message;
+    if (!message) return;
+    const entry = seen.get(message.id);
+    const channelId = message.channel_id ?? entry?.channel;
+    const guildId = entry?.guild;
+    seen.delete(message.id);
+    save();
+    if (channelId) {
+      clearing.add(message.id);
+      phoenix.enqueue(gateway.messageDelete, {
+        id: message.id,
+        channel_id: channelId,
+        ...(guildId ? { guild_id: guildId } : {}),
+      });
+    }
+  },
+});
+
+phoenix.ui.addMessageAction({
+  label: "Clear Edit History",
+  icon: "res://ic_mana_trash",
+  danger: true,
+  visible: (ctx) => !!ctx.message && (seen.get(ctx.message.id)?.changes.length ?? 0) > 0,
+  onPress(ctx) {
+    const message = ctx.message;
+    if (!message) return;
+    const entry = seen.get(message.id);
+    if (!entry) return;
+    entry.changes = [];
+    history.update?.(message.id);
+    save();
   },
 });
 
@@ -372,6 +415,7 @@ const markDeleted = (id: string, channelId?: string, guildId?: string) => {
 
 phoenix.hook(gateway.messageDelete, {
   before(message) {
+    if (clearing.delete(message.id)) return;
     if (settings.keepDeleted && markDeleted(message.id, message.channel_id, message.guild_id)) {
       save();
       return false;
@@ -380,12 +424,15 @@ phoenix.hook(gateway.messageDelete, {
 });
 
 // Desktop drops a message this client deletes before any gateway event, so
-// once Discord confirms the delete, the message goes back in and is marked.
+// once Discord confirms the delete, put the message back only if optimistic
+// delete wasn't already blocked.
 if (isDesktop) {
   phoenix.discord.onResponse({ method: "DELETE", pathPrefix: "/channels/", pathIncludes: "/messages/" }, (res) => {
     const [, channelId, , id, rest] = res.path.split("?")[0].split("/").slice(1);
     if (res.status < 200 || res.status >= 300 || rest !== undefined || !settings.keepDeleted) return;
-    const message = seen.get(id)?.message;
+    const entry = seen.get(id);
+    if (entry?.deletedAt !== undefined) return;
+    const message = entry?.message;
     if (!message || message.channel_id !== channelId || !markDeleted(id)) return;
     save();
     const { nonce: _, ...restored } = message;

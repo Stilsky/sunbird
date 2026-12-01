@@ -137,6 +137,8 @@ pub struct DesktopAction<'js> {
    pub on_press: Function<'js>,
    /// The action whose submenu this one sits in.
    pub parent:   Option<u64>,
+   /// Native menu item id to replace in place (e.g. `"delete"`).
+   pub replace:  Option<String>,
 }
 
 impl DesktopAction<'_> {
@@ -149,6 +151,7 @@ impl DesktopAction<'_> {
          priority:    self.priority,
          has_visible: self.visible.is_some(),
          parent:      self.parent,
+         replace:     self.replace.clone(),
       }
    }
 }
@@ -841,6 +844,9 @@ fn add_message_action<'js>(
    let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let visible = options.get::<_, Option<Function<'js>>>("visible")?;
+   let replace = options
+      .get::<_, Option<String>>("replace")?
+      .filter(|s| !s.is_empty());
    let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
    let on_press = match (
       options.get::<_, Option<Function<'js>>>("onPress")?,
@@ -873,6 +879,7 @@ fn add_message_action<'js>(
             visible:  None,
             on_press: child.get("onPress")?,
             parent:   Some(id),
+            replace:  None,
          })
       })
       .collect::<rquickjs::Result<Vec<_>>>()?;
@@ -886,6 +893,7 @@ fn add_message_action<'js>(
       visible,
       on_press,
       parent: None,
+      replace,
    })?;
    for child in children {
       register_action(ctx, child)?;
@@ -1076,6 +1084,7 @@ fn add_profile_tab<'js>(
       visible: None,
       on_press,
       parent: None,
+      replace: None,
    })?;
 
    let closer = Rc::clone(&tab);

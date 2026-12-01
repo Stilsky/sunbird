@@ -191,6 +191,7 @@ fn install_recv(image: &Image<'static>, located: Found<DesktopGatewayRecv>, can_
    // poll_next.
    match unsafe { image.swap_words(&writes) } {
       Ok(_) => {
+         phoenix_runtime::gateway::set_injector(inject_raw);
          log::info!(
             "gateway receive: hooked {} stream poll_next slots",
             writes.len()
@@ -198,6 +199,29 @@ fn install_recv(image: &Image<'static>, located: Found<DesktopGatewayRecv>, can_
       },
       Err(err) => log::error!("gateway receive: failed to swap vtable slots: {err}"),
    }
+}
+
+/// Hands the gateway a dispatch frame whose `d` payload is already serialized
+/// JSON, waking the gateway task immediately. Returns `false` if no receive
+/// stream is hooked or active yet.
+pub fn inject_raw(event: &str, data_json: &str) -> bool {
+   if POLL_NEXT[0].get().is_none() {
+      return false;
+   }
+   let waker = WAKER.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   let Some(waker) = waker else {
+      return false;
+   };
+   let Ok(name) = serde_json::to_string(event) else {
+      return false;
+   };
+   let frame = format!("{{\"op\":0,\"s\":null,\"t\":{name},\"d\":{data_json}}}");
+   FRAMES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push_back((Instant::now(), frame));
+   waker.wake();
+   true
 }
 
 /// Hands the gateway a dispatch frame for `event` as if Discord sent it. It

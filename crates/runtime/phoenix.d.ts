@@ -1578,6 +1578,9 @@ declare namespace Phoenix {
       visible?(ctx: MessageContext): boolean | Promise<boolean>;
       /// Required unless `children` is given.
       onPress?(ctx: MessageContext): void;
+      /// Replaces a native Desktop menu item with this id in place (e.g. `"delete"`),
+      /// or shows at the top level of the menu if that native item isn't present.
+      replace?: string;
       /// Makes the row a submenu of these. Desktop shows a native submenu, or the rows inline on a
       /// build without one to copy; phones ignore it for now and need `onPress`.
       children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MessageContext): void }[];

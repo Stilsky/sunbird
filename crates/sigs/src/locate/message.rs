@@ -248,9 +248,14 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       .collect::<Vec<_>>();
    picks.sort_unstable();
    picks.dedup();
+   let mut config_copies = vec![config];
    let block = head.iter().find_map(|step| {
       match step.op {
-         Op::Offset { base, offset, .. } if base == config => {
+         Op::Move { dst, src } if config_copies.contains(&src) => {
+            config_copies.push(dst);
+            None
+         },
+         Op::Offset { base, offset, .. } if config_copies.contains(&base) => {
             u64::try_from(offset)
                .ok()
                .filter(|offset| COLORS.contains(offset))
@@ -259,9 +264,11 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          _ => None,
       }
    });
-   let colors = match (picks.len(), block) {
-      (6.., _) => BodyColors::Picks(picks),
-      (_, Some(block)) => BodyColors::Block(block),
+   let colors = match (ix.isa, picks.len(), block) {
+      #[cfg(desktop_locators)]
+      (crate::index::Isa::X86_64 { .. }, _, Some(block)) => BodyColors::Block(block),
+      (_, 6.., _) => BodyColors::Picks(picks),
+      (_, _, Some(block)) => BodyColors::Block(block),
       _ => return Err(format!("message body colors don't decode: {picks:x?}")),
    };
    Ok(MessageBody {

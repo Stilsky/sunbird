@@ -368,9 +368,24 @@ pub fn listened(event: EventId) -> bool {
       .is_some_and(|gateway| gateway.hooked[event.index()].load(Ordering::Acquire))
 }
 
-/// Runs `data` through Phoenix's own handler for `event` ahead of the next
-/// event Phoenix handles.
+static INJECTOR: OnceLock<fn(&str, &str) -> bool> = OnceLock::new();
+
+/// Registers a platform immediate-injection callback (such as Desktop's
+/// gateway stream wake) so [`enqueue`] delivers events right away instead of
+/// waiting for the next server frame.
+pub fn set_injector(injector: fn(&str, &str) -> bool) {
+   let _ = INJECTOR.set(injector);
+}
+
+/// Runs `data` through Phoenix's own handler for `event`, immediately when a
+/// platform injector is active or ahead of the next event Phoenix handles.
 pub fn enqueue(event: EventId, data: String) {
+   if let (Some(inject), Some(gateway)) = (INJECTOR.get(), GATEWAY.get()) {
+      let name = &gateway.registry.entry(event).name;
+      if inject(name, &data) {
+         return;
+      }
+   }
    QUEUE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)

@@ -1494,11 +1494,6 @@ pub fn wrap_with_accessories(
       // The text color is inherited by child text runs.
       b.style_div(&mut outer, |s| {
          s.hsla(s.at.text_color, hsla);
-         s.length(s.at.border_widths[3], gpui_px(3.0));
-         s.hsla(s.at.border_color, hsla);
-         // A faint wash of the tint behind the whole row.
-         let [h, sat, l, _] = hsla;
-         s.solid_background([h, sat, l, 0.12]);
       });
    }
    if !b.push_any(&mut outer, &mut orig) {
