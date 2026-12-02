@@ -1339,8 +1339,11 @@ fn review_avatar_tile(
 pub fn build_reviews_popout_card(
    user_id: u64,
    blocks: Option<&[crate::profile::InlineBlock]>,
+   custom_profile_theme_light: Option<bool>,
    open_vtbl: &'static RcFnVtbl,
 ) -> Option<RawDiv> {
+   use phoenix_themes::Color;
+
    use crate::profile::InlineBlock;
 
    const ALIGN_CENTER: u8 = 4;
@@ -1349,22 +1352,34 @@ pub fn build_reviews_popout_card(
    let sym = SYMBOLS.get()?;
    let b = Builder { sym };
    let pal = crate::mana_theme::sunbird_palette();
-   let text_color = crate::mana_theme::color_to_hsla(pal.text, None);
-   let muted_color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   // Match Discord's `Game Collection` popout card 1:1: 40px height, 8px radius,
-   // 8px horizontal padding, 24px preview tiles, regular 12.5px text, and a
-   // translucent borderless surface that adapts to custom Nitro profile themes.
-   let light_theme = text_color[2] < 0.5;
-   let card_bg = if light_theme {
-      [0.0, 0.0, 0.0, 0.07]
-   } else {
-      [0.0, 0.0, 1.0, 0.09]
-   };
-   let tile_bg = if light_theme {
-      [0.0, 0.0, 0.0, 0.11]
-   } else {
-      [0.0, 0.0, 1.0, 0.12]
-   };
+   // Match Discord's `Game Collection` popout card 1:1:
+   // - Standard profiles use Mana's `user-profile-overlay-background` + `text-strong`.
+   // - Custom Nitro themed profiles use Discord's `#97979f29` translucent overlay
+   //   (neutral gray @ 16.1% alpha) + crisp strong text matching the Nitro theme.
+   let (card_bg, heading_color, muted_color, badge_bg) = custom_profile_theme_light.map_or_else(
+      || {
+         let surface = crate::mana_theme::color_to_hsla(pal.profile_card_bg, None);
+         let heading = crate::mana_theme::color_to_hsla(pal.text_strong, None);
+         let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+         let badge = crate::mana_theme::color_to_hsla(Color::rgba(0x97, 0x97, 0x9F, 0x24), None);
+         (surface, heading, muted, badge)
+      },
+      |light| {
+         let surface = crate::mana_theme::color_to_hsla(Color::rgba(0x97, 0x97, 0x9F, 0x29), None);
+         let heading = if light {
+            crate::mana_theme::color_to_hsla(Color::rgb(0x28, 0x28, 0x2D), None)
+         } else {
+            crate::mana_theme::color_to_hsla(Color::rgb(0xFF, 0xFF, 0xFF), None)
+         };
+         let muted = if light {
+            crate::mana_theme::color_to_hsla(Color::rgba(0x28, 0x28, 0x2D, 0xA6), None)
+         } else {
+            crate::mana_theme::color_to_hsla(Color::rgba(0xFF, 0xFF, 0xFF, 0xA6), None)
+         };
+         let badge = crate::mana_theme::color_to_hsla(Color::rgba(0x97, 0x97, 0x9F, 0x33), None);
+         (surface, heading, muted, badge)
+      },
+   );
 
    let mut card = b.h_row(8.0, true);
    b.style_div(&mut card, |s| {
@@ -1383,7 +1398,7 @@ pub fn build_reviews_popout_card(
       open_vtbl,
    );
 
-   if let Some(title) = b.text_line("User Reviews", text_color, 12.5) {
+   if let Some(title) = b.text_line("User Reviews", heading_color, 12.5) {
       card = b.push_div(card, title);
    }
 
@@ -1423,7 +1438,7 @@ pub fn build_reviews_popout_card(
    if reviewers.len() > 3 {
       let mut extra = chain(sym.div_flex, b.raw_div());
       b.style_div(&mut extra, |s| {
-         s.solid_background(tile_bg);
+         s.solid_background(badge_bg);
          s.lengths(&s.at.size, gpui_px(24.0));
          s.lengths(&s.at.corner_radii, gpui_px(5.0));
          s.set(s.at.align_items, ALIGN_CENTER);
@@ -1431,7 +1446,7 @@ pub fn build_reviews_popout_card(
          s.float(s.at.flex_shrink, 0.0);
       });
       let label = format!("+{}", reviewers.len() - 3);
-      if let Some(lbl) = b.text_line_weighted(&label, text_color, 11.0, Some(600.0)) {
+      if let Some(lbl) = b.text_line_weighted(&label, heading_color, 11.0, Some(600.0)) {
          extra = b.push_div(extra, lbl);
       }
       strip = b.push_div(strip, extra);
@@ -1512,7 +1527,10 @@ pub fn build_reviews_modal_body(
 
    for (block_idx, block) in blocks.iter().enumerate() {
       match block {
-         InlineBlock::Header { .. } => {},
+         InlineBlock::Header { .. } | InlineBlock::Input { .. } => {
+            // Header is shown in the modal title; Input is rendered as a live
+            // native GPUI `TextInput` directly in `modal.rs`.
+         },
          InlineBlock::Text { text, color } => {
             if text.is_empty() || text.starts_with("Hold a review") {
                continue;
@@ -1521,17 +1539,6 @@ pub fn build_reviews_modal_body(
             if let Some(line) = b.text_line(text, hsla, 13.0) {
                root = b.push_div(root, line);
             }
-         },
-         InlineBlock::Input {
-            placeholder,
-            action_id,
-         } => {
-            let label = if placeholder.is_empty() {
-               "Write a review".to_owned()
-            } else {
-               placeholder.clone()
-            };
-            composer = Some((label, *action_id));
          },
          InlineBlock::Buttons { buttons } => {
             if buttons.len() == 1
@@ -2027,13 +2034,29 @@ pub fn wrap_with_accessories(
          s.length(bottom, gpui_px(4.0));
          s.length(left, gpui_px(72.0));
       });
+      let tag_muted = crate::mana_theme::color_to_hsla(
+         crate::mana_theme::sunbird_palette().text_muted,
+         Some(0.72),
+      );
       for (text, color) in lines {
          let hsla = color.map_or(muted, argb_to_hsla);
+         let tag_hsla = color.map_or(tag_muted, argb_to_hsla);
          for subline in text.lines() {
             if subline.is_empty() {
                continue;
             }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
+            if let Some(old_text) = subline.strip_suffix(" (edited)")
+               && !old_text.is_empty()
+            {
+               let mut row = b.h_row(5.0, false);
+               if let Some(body_div) = b.text_line(old_text, hsla, 15.5) {
+                  row = b.push_div(row, body_div);
+               }
+               if let Some(tag_div) = b.text_line("(edited)", tag_hsla, 10.5) {
+                  row = b.push_div(row, tag_div);
+               }
+               acc_box = b.push_div(acc_box, row);
+            } else if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
                acc_box = b.push_div(acc_box, line_div);
             }
          }

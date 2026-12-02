@@ -514,7 +514,7 @@ fn check(
                   format!(
                      "name calls {sites}; time calls {time_sites}; child_node {}, svg_new {}, \
                       push_svg {}, leaf {:#x} (color +{:#x}); node_new {}, ss_new {}, push_child \
-                      {} (impl {}, tag {}), color {:?}, typo {:?}, ml {:?}, wrap {:?}",
+                      {} (impl {}, tag {}), color {:?}, typo {:?}, ml {:?}, wrap {:?}, content {:?}",
                      at(header.child_node),
                      at(header.svg.new),
                      at(header.svg.push),
@@ -534,6 +534,7 @@ fn check(
                         w.slot_offset,
                         at(w.div_children)
                      )),
+                     header.content_finalize.map(&at),
                   )
                }),
          );
@@ -568,11 +569,12 @@ fn check(
             "profile modal",
             desktop::profile_modal(ix).map(|m| {
                format!(
-                  "note {} footer {} user_id +{:#x} variant +{:#x}",
+                  "note {} footer {} user_id +{:#x} variant +{:#x} theme {:?}",
                   at(m.note_render),
                   at(m.popout_footer),
                   m.user_id_offset,
                   m.variant_offset,
+                  m.state_theme_fn.map(&at),
                )
             }),
          );

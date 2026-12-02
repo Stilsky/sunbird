@@ -28,6 +28,7 @@ const HC_ACTION: i32 = 0;
 /// The message is leaving the queue, so each key press is seen once.
 const PM_REMOVE: usize = 1;
 
+const VK_RETURN: usize = 0x0D;
 const VK_CONTROL: i32 = 0x11;
 const VK_SHIFT: i32 = 0x10;
 const VK_MENU: i32 = 0x12;
@@ -86,18 +87,25 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
    unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
-/// Whether a key press is Sunbird's: `Ctrl+Shift+C`, or a plugin's shortcut.
+/// Whether a key press is Sunbird's: `Ctrl+Shift+C`, an inline modal Enter
+/// submit, or a plugin's shortcut.
 fn take_key(wparam: usize, lparam: isize) -> bool {
    let repeat = (lparam & 0x4000_0000) != 0;
-   // Virtual key codes for letters and digits are their ASCII.
-   let Ok(key) = u8::try_from(wparam) else {
-      return false;
-   };
-   if repeat || !key.is_ascii_alphanumeric() {
+   if repeat {
       return false;
    }
    // SAFETY: reads the calling thread's keyboard state.
    let down = |vk| unsafe { GetKeyState(vk) } < 0;
+   if wparam == VK_RETURN && !down(VK_SHIFT) && !down(VK_CONTROL) && !down(VK_MENU) {
+      return crate::take_enter();
+   }
+   // Virtual key codes for letters and digits are their ASCII.
+   let Ok(key) = u8::try_from(wparam) else {
+      return false;
+   };
+   if !key.is_ascii_alphanumeric() {
+      return false;
+   }
    let shortcut = crate::Shortcut {
       key,
       ctrl: down(VK_CONTROL),

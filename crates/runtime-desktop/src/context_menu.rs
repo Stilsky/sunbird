@@ -474,7 +474,17 @@ unsafe extern "C" fn build_context_menu_detour(
    }
 
    let _ = std::panic::catch_unwind(|| {
-      strip_native_items(syms, sret, &["mark-unread", "share-link", "tts"]);
+      strip_native_items(syms, sret, &[
+         "mark-unread",
+         "share-link",
+         "share-image",
+         "share-media",
+         "share",
+         "tts",
+         "bookmark",
+         "reminder",
+         "video-stats-for-nerds",
+      ]);
       if ACTIVE_COUNT.load(Ordering::Acquire) > 0 {
          append_plugin_actions(syms, sret, message_id, channel_id);
       }
@@ -639,14 +649,25 @@ fn strip_native_items(syms: &MenuSymbols, vec: *mut RawMenuVec, hidden_ids: &[&s
    if ptr.is_null() || count == 0 {
       return;
    }
+   let sub_id_at = syms.submenu.and_then(|sub| {
+      Some((
+         sub.tag,
+         id_at.checked_add(sub.props)?.checked_sub(syms.layout.props)?,
+      ))
+   });
    let mut i = 0;
    while i < count {
       // SAFETY: `i < count`, so `ptr.add(i * size)` is within `vec`'s buffer.
       let item = unsafe { std::slice::from_raw_parts(ptr.add(i * size), size) };
+      let tag = unsafe { ptr.add(i * size).cast::<u64>().read_unaligned() };
+      let item_id_at = match sub_id_at {
+         Some((sub_tag, off)) if tag == sub_tag => off,
+         _ => id_at,
+      };
       let matched = hidden_ids.iter().any(|id| {
          u8::try_from(id.len()).is_ok_and(|len| {
-            item.get(id_at) == Some(&len)
-               && item.get(id_at + 1..id_at + 1 + id.len()) == Some(id.as_bytes())
+            item.get(item_id_at) == Some(&len)
+               && item.get(item_id_at + 1..item_id_at + 1 + id.len()) == Some(id.as_bytes())
          })
       });
       if matched {
@@ -665,6 +686,86 @@ fn strip_native_items(syms: &MenuSymbols, vec: *mut RawMenuVec, hidden_ids: &[&s
          i += 1;
       }
    }
+   // Collapse any leading, trailing, or consecutive separators left behind
+   // when a stripped item (like `video-stats-for-nerds`) empties its section.
+   if let Some(sep_tag) = syms.separator_tag {
+      let mut j = 0;
+      while j < count {
+         // SAFETY: `j < count`, so `ptr.add(j * size)` is within `vec`.
+         let is_sep = unsafe { ptr.add(j * size).cast::<u64>().read_unaligned() == sep_tag };
+         let prev_sep = j > 0
+            && unsafe { ptr.add((j - 1) * size).cast::<u64>().read_unaligned() == sep_tag };
+         if is_sep && (j == 0 || j + 1 == count || prev_sep) {
+            let tail = count - j - 1;
+            if tail > 0 {
+               // SAFETY: shifts remaining items left inside `vec`'s buffer.
+               unsafe {
+                  ptr::copy(ptr.add((j + 1) * size), ptr.add(j * size), tail * size);
+               }
+            }
+            count -= 1;
+            // SAFETY: `vec` is valid and `count` is the new logical length.
+            unsafe { (*vec).len = count };
+         } else {
+            j += 1;
+         }
+      }
+   }
+}
+
+/// Finds the index of a native `MenuItem` whose inline short id matches `target_id`.
+fn find_native_item(syms: &MenuSymbols, vec: *mut RawMenuVec, target_id: &str) -> Option<usize> {
+   let (Some(id_at), Ok(len)) = (syms.id_offset, u8::try_from(target_id.len())) else {
+      return None;
+   };
+   let size = syms.layout.size;
+   // SAFETY: `vec` is the live `Vec<MenuItem>` built by `orig_build`, with
+   // `(*vec).len` contiguous items of `size` bytes each.
+   let (ptr, count) = unsafe { ((*vec).ptr.cast::<u8>(), (*vec).len) };
+   if ptr.is_null() || count == 0 {
+      return None;
+   }
+   // SAFETY: `ptr` owns `count * size` bytes inside the `Vec` buffer.
+   let items = unsafe { std::slice::from_raw_parts(ptr, count * size) };
+   items.chunks_exact(size).position(|item| {
+      item.get(id_at) == Some(&len)
+         && item.get(id_at + 1..id_at + 1 + target_id.len()) == Some(target_id.as_bytes())
+   })
+}
+
+/// Inserts `item` directly after `after_idx` inside `vec`, using Discord's own
+/// `vec_push` for capacity growth and shifting the tail right by one slot.
+fn insert_after_index(
+   syms: &MenuSymbols,
+   vec: *mut RawMenuVec,
+   after_idx: usize,
+   item: &mut RawMenuItem,
+) -> bool {
+   let size = syms.layout.size;
+   // SAFETY: `vec_push` grows `vec` if needed and moves `item` into the last slot.
+   unsafe { (syms.vec_push)(vec, item) };
+   // SAFETY: `vec` was just pushed to, so `len >= 1` and `ptr` is valid.
+   let (ptr, count) = unsafe { ((*vec).ptr.cast::<u8>(), (*vec).len) };
+   let insert_at = after_idx + 1;
+   if ptr.is_null() || insert_at >= count {
+      return true;
+   }
+   let tail = count - 1 - insert_at;
+   if tail > 0 {
+      let mut tmp = RawMenuItem::zeroed();
+      // SAFETY: rotates the newly pushed element at `count - 1` into `insert_at`
+      // inside `vec`'s owned buffer.
+      unsafe {
+         ptr::copy_nonoverlapping(ptr.add((count - 1) * size), tmp.as_mut_ptr(), size);
+         ptr::copy(
+            ptr.add(insert_at * size),
+            ptr.add((insert_at + 1) * size),
+            tail * size,
+         );
+         ptr::copy_nonoverlapping(tmp.as_mut_ptr(), ptr.add(insert_at * size), size);
+      }
+   }
+   true
 }
 
 /// Replaces a native `MenuItem` whose inline short id matches `target_id` in
@@ -675,28 +776,15 @@ fn replace_native_item(
    target_id: &str,
    replacement: &mut RawMenuItem,
 ) -> bool {
-   let (Some(id_at), Ok(len)) = (syms.id_offset, u8::try_from(target_id.len())) else {
+   let Some(idx) = find_native_item(syms, vec, target_id) else {
       return false;
    };
    let size = syms.layout.size;
-   // SAFETY: `vec` is the live `Vec<MenuItem>` built by `orig_build`, with
-   // `(*vec).len` contiguous items of `size` bytes each.
-   let (ptr, count) = unsafe { ((*vec).ptr.cast::<u8>(), (*vec).len) };
-   if ptr.is_null() || count == 0 {
-      return false;
-   }
-   // SAFETY: `ptr` owns `count * size` bytes inside the `Vec` buffer.
-   let items = unsafe { std::slice::from_raw_parts_mut(ptr, count * size) };
-   let Some(slot) = items.chunks_exact_mut(size).find(|item| {
-      item.get(id_at) == Some(&len)
-         && item.get(id_at + 1..id_at + 1 + target_id.len()) == Some(target_id.as_bytes())
-   }) else {
-      return false;
-   };
-   // SAFETY: `replacement` is a freshly initialized `RawMenuItem` of `size`
-   // bytes; overwriting the native slot transfers ownership into `vec`.
+   // SAFETY: `idx < (*vec).len`, so `ptr.add(idx * size)` is a valid `MenuItem`
+   // slot; overwriting it transfers ownership of `replacement` into `vec`.
    unsafe {
-      ptr::copy_nonoverlapping(replacement.as_mut_ptr(), slot.as_mut_ptr(), size);
+      let ptr = (*vec).ptr.cast::<u8>();
+      ptr::copy_nonoverlapping(replacement.as_mut_ptr(), ptr.add(idx * size), size);
    }
    true
 }
@@ -719,11 +807,19 @@ fn append_plugin_actions(
       return;
    }
 
+   let delete_idx = find_native_item(syms, vec, "delete");
    let mut top_level: Vec<&ActionMeta> = Vec::new();
    for action in visible {
       if let Some(target_id) = action.replace.as_deref()
          && let Some(mut item) = action_item(syms, action, message_id, channel_id)
          && replace_native_item(syms, vec, target_id, &mut item)
+      {
+         continue;
+      }
+      if action.label == "Clear Edit History"
+         && let Some(idx) = delete_idx
+         && let Some(mut item) = action_item(syms, action, message_id, channel_id)
+         && insert_after_index(syms, vec, idx, &mut item)
       {
          continue;
       }

@@ -120,6 +120,16 @@ static WRAP_VTBL: crate::gpui::RcFnVtbl = crate::gpui::RcFnVtbl {
    extra:         ptr::null(),
 };
 
+static WRAP_ROW_VTBL: crate::gpui::RcFnVtbl = crate::gpui::RcFnVtbl {
+   drop_in_place: ptr::null(),
+   size:          size_of::<u64>(),
+   align:         align_of::<u64>(),
+   call_once:     wrap_row_cb as *const c_void,
+   call_mut:      wrap_row_cb as *const c_void,
+   call:          wrap_row_cb as *const c_void,
+   extra:         ptr::null(),
+};
+
 /// `NodeChild::Text(SharedString)`: discriminant at `+0`, 24-byte `SharedString`
 /// at `+8`.
 #[repr(C, align(8))]
@@ -169,11 +179,23 @@ pub struct Symbols {
    time_slots:   Vec<usize>,
 }
 
+type ContentFinalizeFn =
+   unsafe extern "C" fn(*mut c_void, usize, usize, *const c_void) -> *mut c_void;
+
 static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
+static ORIG_CONTENT_FINALIZE: OnceLock<ContentFinalizeFn> = OnceLock::new();
+static CONTENT_MSG_ID_OFFSET: std::sync::atomic::AtomicUsize =
+   std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the inner message-content node hook is active (rendering edit
+/// history directly above the current message text).
+pub fn content_hooked() -> bool {
+   ORIG_CONTENT_FINALIZE.get().is_some()
+}
 
 /// Hooks the header builders' name and timestamp calls, from `DllMain`.
 pub fn install(image: &Image<'static>, found: Result<Located, String>) {
-   let (symbols, sites, time_sites, frame) = match found {
+   let (symbols, sites, time_sites, frame, content_finalize, msg_id_offset) = match found {
       Ok(found) => found,
       Err(err) => {
          log::warn!("desktop headers: {err}, skipping");
@@ -225,11 +247,169 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
          Err(err) => log::warn!("desktop headers: header timestamp hook failed: {err}"),
       }
    }
+   if let Some(addr) = content_finalize {
+      CONTENT_MSG_ID_OFFSET.store(msg_id_offset, Ordering::Release);
+      // SAFETY: runs from `prepare` before Discord threads execute;
+      // `content_finalize_detour` matches the verified 4-arg `Rc<Node>` ABI.
+      if let Some(orig) = unsafe {
+         crate::hook::<ContentFinalizeFn>(
+            image,
+            addr,
+            content_finalize_detour as *const () as usize,
+            "desktop headers: content_finalize hook failed",
+         )
+      } {
+         let _ = ORIG_CONTENT_FINALIZE.set(orig);
+         log::info!(
+            "desktop headers: hooked message content finalize @ {addr:#x} (msg_id +{msg_id_offset:#x})"
+         );
+      }
+   }
 }
 
-/// The symbols, the name calls, the timestamp calls, and what the detours read
-/// the message id from.
-type Located = (Symbols, Vec<usize>, Vec<usize>, desktop::Frame);
+#[expect(
+   clippy::too_many_lines,
+   reason = "builds the edit history flex rows natively"
+)]
+unsafe extern "C" fn content_finalize_detour(
+   node: *mut c_void,
+   a1: usize,
+   a2: usize,
+   msg_view: *const c_void,
+) -> *mut c_void {
+   let Some(orig) = ORIG_CONTENT_FINALIZE.get().copied() else {
+      return node;
+   };
+   // SAFETY: forwards all 4 arguments verbatim to `content_finalize`.
+   let content = unsafe { orig(node, a1, a2, msg_view) };
+   if content.is_null() || msg_view.is_null() || !accessories::active() {
+      return content;
+   }
+   let msg_off = CONTENT_MSG_ID_OFFSET.load(Ordering::Acquire);
+   if msg_off == 0 {
+      return content;
+   }
+   // SAFETY: `msg_view` is Discord's live `&MessageViewData` and `msg_off` is
+   // its decoded `message_id` offset.
+   let message_id = unsafe { msg_view.cast::<u8>().add(msg_off).cast::<u64>().read_unaligned() };
+   if message_id == 0 {
+      return content;
+   }
+   let edits = accessories::lookup_cached_edits(message_id);
+   if edits.is_empty() {
+      return content;
+   }
+   let Some(symbols) = SYMBOLS.get() else {
+      return content;
+   };
+   let t = &symbols.text;
+   // SAFETY: builds a vertical wrapper `Rc<Node>` with `content` (the header
+   // row `Username [Tag] Timestamp`) FIRST, followed directly underneath by
+   // each previous edit on a horizontal flex row (`old_text` at full message
+   // size + small `(edited)` caption tag), sitting right above the current
+   // message body (`so (edited)`).
+   unsafe {
+      let mut wrapper = (t.node_new)();
+      if wrapper.is_null() {
+         return content;
+      }
+      wrapper = (symbols.child_node)(wrapper, content);
+      if wrapper.is_null() {
+         return content;
+      }
+      for (old_text, color) in &edits {
+         let mut row = (t.node_new)();
+         if row.is_null() {
+            continue;
+         }
+         let text_rgba = accessories::argb_to_rgba(color.unwrap_or(DEFAULT_TEXT_COLOR));
+         let tag_rgba = accessories::argb_to_rgba(color.unwrap_or(0xB894_9BA4));
+
+         let mut text_span = (t.node_new)();
+         if !text_span.is_null() {
+            if let Some(set_text_color) = t.text_color {
+               text_span = set_text_color(text_span, text_rgba);
+            }
+            if !text_span.is_null() {
+               let mut child = NodeChildText {
+                  tag:  t.text_tag,
+                  _pad: 0,
+                  text: [0; 24],
+               };
+               (t.shared_str_new)(child.text.as_mut_ptr(), old_text.as_ptr(), old_text.len());
+               text_span = (t.push_child)(text_span, &raw const child, t.push_impl as *const c_void);
+            }
+            if !text_span.is_null() {
+               row = (symbols.child_node)(row, text_span);
+            }
+         }
+
+         let mut tag_span = (t.node_new)();
+         if !tag_span.is_null() {
+            if let Some(margin_left) = t.margin_left {
+               tag_span = margin_left(tag_span, 4.0);
+            }
+            if !tag_span.is_null()
+               && let Some((set_typography, variant)) = t.typography
+            {
+               tag_span = set_typography(tag_span, variant);
+            }
+            if !tag_span.is_null()
+               && let Some(set_text_color) = t.text_color
+            {
+               tag_span = set_text_color(tag_span, tag_rgba);
+            }
+            if !tag_span.is_null() {
+               const TAG: &str = "(edited)";
+               let mut child = NodeChildText {
+                  tag:  t.text_tag,
+                  _pad: 0,
+                  text: [0; 24],
+               };
+               (t.shared_str_new)(child.text.as_mut_ptr(), TAG.as_ptr(), TAG.len());
+               tag_span = (t.push_child)(tag_span, &raw const child, t.push_impl as *const c_void);
+            }
+            if !tag_span.is_null() {
+               row = (symbols.child_node)(row, tag_span);
+            }
+         }
+
+         if !row.is_null() {
+            if let Some(w) = t.node_wrap.as_ref()
+               && let Some(rc_ptr) = crate::gpui::alloc_rc_u64(0)
+            {
+               let node_data = (w.make_mut)(&raw mut row);
+               let inter = (w.interactivity_mut)(node_data);
+               let slot = inter.add(w.slot_offset);
+               (w.drop_slot)(slot);
+               slot
+                  .cast::<*mut crate::gpui::RcInner>()
+                  .write_unaligned(rc_ptr);
+               slot
+                  .add(8)
+                  .cast::<*const crate::gpui::RcFnVtbl>()
+                  .write_unaligned(&raw const WRAP_ROW_VTBL);
+            }
+            wrapper = (symbols.child_node)(wrapper, row);
+            if wrapper.is_null() {
+               return content;
+            }
+         }
+      }
+      wrapper
+   }
+}
+
+/// The symbols, the name calls, the timestamp calls, what the detours read
+/// the message id from, and the inner message-content finalize hook.
+type Located = (
+   Symbols,
+   Vec<usize>,
+   Vec<usize>,
+   desktop::Frame,
+   Option<usize>,
+   usize,
+);
 
 /// Finds [`Located`]. Runs before any hook goes in.
 pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
@@ -297,7 +477,14 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
    };
    let sites = header.sites.iter().map(|site| site.site).collect();
    let time_sites = header.time_sites.iter().map(|site| site.site).collect();
-   Ok((symbols, sites, time_sites, header.frame))
+   Ok((
+      symbols,
+      sites,
+      time_sites,
+      header.frame,
+      header.content_finalize,
+      body.message_id,
+   ))
 }
 
 /// Message id to author id, `0` while the lookup is pending or found nothing.
@@ -453,6 +640,32 @@ unsafe extern "C" fn wrap_tooltip_cb(
       } else {
          crate::gpui::write_any(with_kids, sret);
       }
+   });
+   sret
+}
+
+/// `Node::wrap_gpui` callback that lays an edit-history row's children
+/// (`old_text` and `(edited)`) out horizontally on one line via GPUI's `h_row`.
+unsafe extern "C" fn wrap_row_cb(
+   sret: *mut crate::gpui::RawAnyElement,
+   _data: *const u64,
+   children: *mut [u8; 24],
+) -> *mut crate::gpui::RawAnyElement {
+   if sret.is_null() {
+      return sret;
+   }
+   let _ = std::panic::catch_unwind(|| {
+      let Some(wrap) = SYMBOLS.get().and_then(|s| s.text.node_wrap.as_ref()) else {
+         return;
+      };
+      let Some(mut row_div) = crate::gpui::h_row(0.0, false) else {
+         return;
+      };
+      let mut with_kids = crate::gpui::RawDiv::zeroed();
+      // SAFETY: `div_children` moves `row_div` and `children` (`Vec<AnyElement>`)
+      // into `with_kids`.
+      unsafe { (wrap.div_children)(&raw mut with_kids, &raw mut row_div, children) };
+      crate::gpui::write_any(with_kids, sret);
    });
    sret
 }

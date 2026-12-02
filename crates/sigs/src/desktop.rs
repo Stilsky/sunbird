@@ -1786,9 +1786,14 @@ pub struct MessageHeader {
    /// What the islands hand the detours, which the slots are read from.
    pub frame:      Frame,
    /// `child_node(node, child) -> node`, adding a node as a child.
-   pub child_node: usize,
-   pub svg:        NodeSvg,
-   pub text:       NodeText,
+   pub child_node:       usize,
+   pub svg:              NodeSvg,
+   pub text:             NodeText,
+   /// `fn(content_node, a1, a2, msg_view) -> content_node`, finalizing the
+   /// inner message-content `Rc<Node>` (below the username header and right of
+   /// the avatar) for both headered and grouped messages.
+   #[serde(default)]
+   pub content_finalize: Option<usize>,
 }
 
 /// A `call` adding the timestamp node to a header row (`child_node` or
@@ -1870,6 +1875,9 @@ pub struct HeaderSite {
 const HEADER_APP_TAG: &[u8] = b"\x0fheader-app-tag-\xc0\x00";
 /// The timestamp's element id template, loaded by the same header row builders.
 const MESSAGE_TIME: &[u8] = b"\x0dmessage-time-\xc0\x00";
+/// The inner message-content node's element id template, right before
+/// `content_finalize`.
+const MESSAGE_CONTENT_ID: &[u8] = b"\x0fmessage-header-\xc0\x00";
 /// The most header row builders a build has had.
 pub const MAX_HEADER_BUILDERS: usize = 3;
 /// A bundled icon drawn as a node SVG leaf.
@@ -1952,6 +1960,7 @@ pub fn message_header(image: &Image<'_>, body: usize) -> Found<MessageHeader> {
    }
    let child_node = child_node.ok_or("header child_node not found")?;
    let (time_sites, text) = node_text_and_time_sites(image, &builders, &decoded, child_node)?;
+   let content_finalize = find_content_finalize(image, &builders);
    Ok(MessageHeader {
       sites,
       time_sites,
@@ -1959,7 +1968,55 @@ pub fn message_header(image: &Image<'_>, body: usize) -> Found<MessageHeader> {
       child_node,
       svg: node_svg(image, body)?,
       text,
+      content_finalize,
    })
+}
+
+/// Locates the small `content_finalize(content_node, a1, a2, msg_view) -> node`
+/// wrapper called right after the message content node's markdown children are
+/// pushed inside the header row builder.
+fn find_content_finalize(image: &Image<'_>, builders: &[usize]) -> Option<usize> {
+   let abi = Abi::of(image);
+   let arg3 = reg_name(abi.arg(3));
+   let all: HashSet<usize> = builders.iter().copied().collect();
+   let mut found = Vec::new();
+   for addr in image.find_bytes(MESSAGE_CONTENT_ID) {
+      for lea in lea_refs(image, addr) {
+         let Some((start, end)) = image.function_bounds(lea) else {
+            continue;
+         };
+         if !all.contains(&start) {
+            continue;
+         }
+         let Some(tail) = image.read(lea, (end - lea).min(512)) else {
+            continue;
+         };
+         let lines = phoenix_hook::x86::disasm(tail, lea, 80);
+         for line in &lines {
+            let Some(target) = callee(image, line) else {
+               continue;
+            };
+            let Some((fstart, fend)) = image.function_bounds(target) else {
+               continue;
+            };
+            if fstart != target || fend - fstart > 64 {
+               continue;
+            }
+            let Ok(code) = function_code(image, target, "") else {
+               continue;
+            };
+            let flines = phoenix_hook::x86::disasm(code, target, 32);
+            let call_count = flines.iter().filter(|l| callee(image, l).is_some()).count();
+            let stores_arg3 = flines
+               .iter()
+               .any(|l| l.text.starts_with("mov [") && l.text.ends_with(&format!("],{arg3}")));
+            if call_count == 1 && stores_arg3 && !found.contains(&target) {
+               found.push(target);
+            }
+         }
+      }
+   }
+   (found.len() == 1).then(|| found[0])
 }
 
 /// Decodes `NodeText` primitives and timestamp-insertion calls from the
@@ -4763,6 +4820,10 @@ pub struct ProfileModal {
    /// Byte offset of the profile surface variant (`u8`: `1` = Full Modal) inside
    /// `UserProfileView` (`self`).
    pub variant_offset: usize,
+   /// `fn(state: *const c_void) -> u8` returning `Option<bool>` for whether the
+   /// profile has a custom Nitro theme (`0` = light, `1` = dark, `2` = none).
+   #[serde(default)]
+   pub state_theme_fn: Option<usize>,
 }
 
 /// Locates Desktop Phoenix's GPUI User Profile Note renderer, compact popout
@@ -4893,11 +4954,52 @@ pub fn profile_modal(ix: &crate::index::Index<'_>) -> Found<ProfileModal> {
       _ => return Err("profile modal: user_id offset not found".to_owned()),
    };
 
+   let arg0 = ix.isa.arg(0);
+   let footer_calls: std::collections::HashSet<usize> = footer_fn.calls().into_iter().collect();
+   let theme_candidates: Vec<usize> = view_calls
+      .into_iter()
+      .filter(|c| footer_calls.contains(c))
+      .filter(|&callee| {
+         let Some(arg0) = arg0 else {
+            return false;
+         };
+         let Ok(func) = ix.func(callee) else {
+            return false;
+         };
+         if func.end.saturating_sub(func.start) > 128 {
+            return false;
+         }
+         let steps = func.steps();
+         let mut tag_off = None;
+         let mut color_off = None;
+         for step in &steps {
+            if let Op::Load {
+               base,
+               offset,
+               size,
+               ..
+            } = step.op
+               && base == arg0
+               && offset > 0x100
+            {
+               if size == 1 && tag_off.is_none() {
+                  tag_off = Some(offset);
+               } else if size == 4 && color_off.is_none() {
+                  color_off = Some(offset);
+               }
+            }
+         }
+         matches!((tag_off, color_off), (Some(t), Some(c)) if t - c == 8)
+      })
+      .collect();
+   let state_theme_fn = (theme_candidates.len() == 1).then(|| theme_candidates[0]);
+
    Ok(ProfileModal {
       note_render,
       popout_footer,
       user_id_offset,
       variant_offset,
+      state_theme_fn,
    })
 }
 

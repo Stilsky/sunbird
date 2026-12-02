@@ -251,6 +251,35 @@ pub fn lookup_cached_header(message_id: u64) -> Vec<RenderedAccessory> {
       .collect()
 }
 
+/// Suffix used by `message-logger` for previous edit versions so they can be
+/// rendered directly above the current message body in Vencord style.
+const EDIT_SUFFIX: &str = " (edited)";
+
+/// Fast read-only lookup of cached edit-history lines (`"<old> (edited)"`) for
+/// `headers::content_finalize_detour`, returning `(old_text, optional_color)`.
+pub fn lookup_cached_edits(message_id: u64) -> Vec<(String, Option<u32>)> {
+   let Ok(guard) = CACHE.read() else {
+      return Vec::new();
+   };
+   let Some(CacheEntry::Ready(items)) = guard.get(message_id) else {
+      return Vec::new();
+   };
+   let mut out = Vec::new();
+   for item in items {
+      if item.header || item.text.is_empty() {
+         continue;
+      }
+      for line in item.text.lines() {
+         if let Some(old) = line.strip_suffix(EDIT_SUFFIX)
+            && !old.is_empty()
+         {
+            out.push((old.to_owned(), item.color));
+         }
+      }
+   }
+   out
+}
+
 /// Fast read-only tint lookup for `build_body_detour` (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
@@ -479,10 +508,21 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
    };
 
    let tint = items.iter().rev().find_map(|item| item.tint);
+   let inline_edits = crate::headers::content_hooked();
    let lines = items
       .into_iter()
       .filter(|item| !item.header && !item.text.is_empty())
-      .map(|item| (item.text, item.color))
+      .filter_map(|item| {
+         if !inline_edits {
+            return Some((item.text, item.color));
+         }
+         let kept: Vec<&str> = item
+            .text
+            .lines()
+            .filter(|line| !line.ends_with(EDIT_SUFFIX))
+            .collect();
+         (!kept.is_empty()).then(|| (kept.join("\n"), item.color))
+      })
       .collect::<Vec<_>>();
    if lines.is_empty() && tint.is_none() {
       return;

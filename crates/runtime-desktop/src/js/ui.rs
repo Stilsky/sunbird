@@ -1138,6 +1138,10 @@ pub fn invoke_inline_profile_action(action_id: u64) {
    invoke_page_button(action_id, None);
 }
 
+pub fn submit_inline_profile_input(action_id: u64, value: String) {
+   invoke_page_button(action_id, Some(value));
+}
+
 #[expect(clippy::too_many_lines, reason = "maps each ProfileBlock variant to InlineBlock")]
 fn parse_inline_blocks<'js>(
    ctx: &Ctx<'js>,
@@ -1191,21 +1195,10 @@ fn parse_inline_blocks<'js>(
                   .unwrap_or_else(|| "Write a review".to_owned());
                if let Ok(on_submit) = item.get::<_, Function<'js>>("onSubmit") {
                   let submit_id = register_btn(on_submit);
-                  let prompt_title = placeholder.clone();
-                  if let Ok(open_fn) = Function::new(ctx.clone(), move || {
-                     modal::open_prompt(Prompt {
-                        title:     prompt_title.clone(),
-                        on_submit: Arc::new(move |text| {
-                           invoke_page_button(submit_id, Some(text));
-                        }),
-                     });
-                  }) {
-                     let action_id = register_btn(open_fn);
-                     out.push(InlineBlock::Input {
-                        placeholder,
-                        action_id,
-                     });
-                  }
+                  out.push(InlineBlock::Input {
+                     placeholder,
+                     action_id: submit_id,
+                  });
                }
             },
             "button" => {
@@ -1356,7 +1349,7 @@ fn add_profile_tab<'js>(
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
 
-   if plugin != "reviewdb" || !crate::profile::hooked() {
+   if plugin != "cancel-friend-request" && (plugin != "reviewdb" || !crate::profile::hooked()) {
       let opener = Rc::clone(&tab);
       let on_press = Function::new(ctx.clone(), move |ctx: Ctx<'js>, arg: Object<'js>| {
          let author = arg

@@ -101,7 +101,7 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
 /// `active_colors` changes so GPUI render passes never lock `STATE` or call
 /// `SemanticColors::get_mut`.
-static PALETTE_CACHE: [AtomicU32; 9] = {
+static PALETTE_CACHE: [AtomicU32; 11] = {
    let d = SunbirdPalette::DEFAULT.to_rgba_words();
    [
       AtomicU32::new(d[0]),
@@ -113,6 +113,8 @@ static PALETTE_CACHE: [AtomicU32; 9] = {
       AtomicU32::new(d[6]),
       AtomicU32::new(d[7]),
       AtomicU32::new(d[8]),
+      AtomicU32::new(d[9]),
+      AtomicU32::new(d[10]),
    ]
 };
 
@@ -907,32 +909,38 @@ pub fn radius_scale() -> Option<f32> {
 /// dividers, modals, code blocks, and notification banners).
 #[derive(Clone, Copy, Debug)]
 pub struct SunbirdPalette {
-   pub bg_surface: Color,
-   pub bg_code:    Color,
-   pub border:     Color,
-   pub text:       Color,
-   pub text_muted: Color,
-   pub accent:     Color,
-   pub danger:     Color,
-   pub positive:   Color,
+   pub bg_surface:      Color,
+   pub bg_code:         Color,
+   pub border:          Color,
+   pub text:            Color,
+   pub text_muted:      Color,
+   pub accent:          Color,
+   pub danger:          Color,
+   pub positive:        Color,
    /// Discord's own interactive icons, like the chat bar's.
-   pub icon:       Color,
+   pub icon:            Color,
+   /// High-contrast headings and card labels (`text-strong`).
+   pub text_strong:     Color,
+   /// Unthemed profile popout card surface (`user-profile-overlay-background`).
+   pub profile_card_bg: Color,
 }
 
 impl SunbirdPalette {
    const DEFAULT: Self = Self {
-      bg_surface: Color::rgb(0x2B, 0x2D, 0x31),
-      bg_code:    Color::rgb(0x12, 0x14, 0x1A),
-      border:     Color::rgb(0x3F, 0x41, 0x47),
-      text:       Color::rgb(0xF2, 0xF3, 0xF5),
-      text_muted: Color::rgb(0xB5, 0xBA, 0xC1),
-      accent:     Color::rgb(0x58, 0x65, 0xF2),
-      danger:     Color::rgb(0xFF, 0x7B, 0x72),
-      positive:   Color::rgb(0x7E, 0xE7, 0x87),
-      icon:       Color::rgb(0xB5, 0xBA, 0xC1),
+      bg_surface:      Color::rgb(0x2B, 0x2D, 0x31),
+      bg_code:         Color::rgb(0x12, 0x14, 0x1A),
+      border:          Color::rgb(0x3F, 0x41, 0x47),
+      text:            Color::rgb(0xF2, 0xF3, 0xF5),
+      text_muted:      Color::rgb(0xB5, 0xBA, 0xC1),
+      accent:          Color::rgb(0x58, 0x65, 0xF2),
+      danger:          Color::rgb(0xFF, 0x7B, 0x72),
+      positive:        Color::rgb(0x7E, 0xE7, 0x87),
+      icon:            Color::rgb(0xB5, 0xBA, 0xC1),
+      text_strong:     Color::rgb(0xFF, 0xFF, 0xFF),
+      profile_card_bg: Color::rgb(0x2C, 0x2D, 0x32),
    };
 
-   const fn to_rgba_words(self) -> [u32; 9] {
+   const fn to_rgba_words(self) -> [u32; 11] {
       [
          self.bg_surface.to_rgba_u32(),
          self.bg_code.to_rgba_u32(),
@@ -943,6 +951,8 @@ impl SunbirdPalette {
          self.danger.to_rgba_u32(),
          self.positive.to_rgba_u32(),
          self.icon.to_rgba_u32(),
+         self.text_strong.to_rgba_u32(),
+         self.profile_card_bg.to_rgba_u32(),
       ]
    }
 }
@@ -975,15 +985,17 @@ pub const fn color_to_argb(color: Color) -> u32 {
 #[must_use]
 pub fn sunbird_palette() -> SunbirdPalette {
    SunbirdPalette {
-      bg_surface: Color::from_rgba_u32(PALETTE_CACHE[0].load(Ordering::Relaxed)),
-      bg_code:    Color::from_rgba_u32(PALETTE_CACHE[1].load(Ordering::Relaxed)),
-      border:     Color::from_rgba_u32(PALETTE_CACHE[2].load(Ordering::Relaxed)),
-      text:       Color::from_rgba_u32(PALETTE_CACHE[3].load(Ordering::Relaxed)),
-      text_muted: Color::from_rgba_u32(PALETTE_CACHE[4].load(Ordering::Relaxed)),
-      accent:     Color::from_rgba_u32(PALETTE_CACHE[5].load(Ordering::Relaxed)),
-      danger:     Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
-      positive:   Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
-      icon:       Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
+      bg_surface:      Color::from_rgba_u32(PALETTE_CACHE[0].load(Ordering::Relaxed)),
+      bg_code:         Color::from_rgba_u32(PALETTE_CACHE[1].load(Ordering::Relaxed)),
+      border:          Color::from_rgba_u32(PALETTE_CACHE[2].load(Ordering::Relaxed)),
+      text:            Color::from_rgba_u32(PALETTE_CACHE[3].load(Ordering::Relaxed)),
+      text_muted:      Color::from_rgba_u32(PALETTE_CACHE[4].load(Ordering::Relaxed)),
+      accent:          Color::from_rgba_u32(PALETTE_CACHE[5].load(Ordering::Relaxed)),
+      danger:          Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
+      positive:        Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
+      icon:            Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
+      text_strong:     Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
+      profile_card_bg: Color::from_rgba_u32(PALETTE_CACHE[10].load(Ordering::Relaxed)),
    }
 }
 
@@ -1006,29 +1018,38 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
       default
    };
    store_palette_cache(SunbirdPalette {
-      bg_surface: pick(
+      bg_surface:      pick(
          &["background-surface-high", "background-base-lower"],
          fallback.bg_surface,
       ),
-      bg_code:    pick(
+      bg_code:         pick(
          &["background-base-lowest", "background-base-lower"],
          fallback.bg_code,
       ),
-      border:     pick(&["border-subtle", "border-normal"], fallback.border),
-      text:       pick(&["text-default", "text-normal"], fallback.text),
-      text_muted: pick(&["text-muted", "text-subtle"], fallback.text_muted),
-      accent:     pick(&["background-brand", "brand-500"], fallback.accent),
-      danger:     pick(
+      border:          pick(&["border-subtle", "border-normal"], fallback.border),
+      text:            pick(&["text-default", "text-normal"], fallback.text),
+      text_muted:      pick(&["text-muted", "text-subtle"], fallback.text_muted),
+      accent:          pick(&["background-brand", "brand-500"], fallback.accent),
+      danger:          pick(
          &["text-feedback-critical", "status-danger"],
          fallback.danger,
       ),
-      positive:   pick(
+      positive:        pick(
          &["text-feedback-positive", "status-positive"],
          fallback.positive,
       ),
-      icon:       pick(
+      icon:            pick(
          &["interactive-icon-default", "interactive-normal"],
          fallback.icon,
+      ),
+      text_strong:     pick(&["text-strong", "text-default"], fallback.text_strong),
+      profile_card_bg: pick(
+         &[
+            "user-profile-overlay-background",
+            "background-surface-higher",
+            "background-surface-high",
+         ],
+         fallback.profile_card_bg,
       ),
    });
 }

@@ -220,6 +220,7 @@ pub struct Shortcut {
 }
 
 static SHORTCUT_HANDLER: OnceLock<fn(Shortcut) -> bool> = OnceLock::new();
+static ENTER_HANDLER: OnceLock<fn() -> bool> = OnceLock::new();
 
 /// Sends [`Shortcut`]s to `handler`, which returns whether it took the key so
 /// Discord never sees it. It runs on Discord's UI thread, so it must not wait.
@@ -228,11 +229,22 @@ pub fn set_shortcut_handler(handler: fn(Shortcut) -> bool) {
    let _ = SHORTCUT_HANDLER.set(handler);
 }
 
+/// Registers an unmodified-Enter key handler on Discord's UI thread (e.g. for
+/// submitting inline modal inputs). Returns `true` to consume the key press.
+pub fn set_enter_handler(handler: fn() -> bool) {
+   let _ = ENTER_HANDLER.set(handler);
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn take_shortcut(shortcut: Shortcut) -> bool {
    SHORTCUT_HANDLER
       .get()
       .is_some_and(|handler| handler(shortcut))
+}
+
+#[cfg(windows)]
+pub(crate) fn take_enter() -> bool {
+   ENTER_HANDLER.get().is_some_and(|handler| handler())
 }
 
 /// Opens the Sunbird `DevTools` / Runtime Console in the default browser

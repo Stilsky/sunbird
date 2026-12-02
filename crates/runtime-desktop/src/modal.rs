@@ -916,6 +916,7 @@ struct FieldEntities {
    url:    Option<RawEntity>,
    code:   Option<RawEntity>,
    search: Option<RawEntity>,
+   review: Option<RawEntity>,
 }
 
 static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
@@ -923,8 +924,27 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
       url:    None,
       code:   None,
       search: None,
+      review: None,
    })
 });
+
+/// Active `ReviewDB` inline composer `onSubmit` action id (`0` when the Reviews
+/// modal is closed or the user is not authorized to review).
+static REVIEW_SUBMIT_ACTION: AtomicU64 = AtomicU64::new(0);
+/// Set on the UI thread when Enter is pressed while the inline review textbox
+/// is active; drained on the next `build_overlay` pass.
+static PENDING_REVIEW_SUBMIT: AtomicBool = AtomicBool::new(false);
+/// Clears leftover draft text when opening a fresh Reviews modal.
+static PENDING_REVIEW_CLEAR: AtomicBool = AtomicBool::new(false);
+
+fn on_enter_key() -> bool {
+   if REVIEW_SUBMIT_ACTION.load(Ordering::Acquire) == 0 {
+      return false;
+   }
+   PENDING_REVIEW_SUBMIT.store(true, Ordering::Release);
+   force_redraw();
+   true
+}
 
 /// A page's text box, with the text last seen in it, and whether it waits to
 /// be filled from its section's `initial`.
@@ -1025,6 +1045,7 @@ enum FieldSlot {
    Url,
    Code,
    Search,
+   Review,
 }
 
 /// A text box drawn on a page, and what it holds.
@@ -1570,6 +1591,10 @@ pub fn rendered() -> bool {
 }
 
 fn set_active(modal: ActiveModal) {
+   if !matches!(modal, ActiveModal::Reviews { .. }) {
+      REVIEW_SUBMIT_ACTION.store(0, Ordering::Release);
+      PENDING_REVIEW_SUBMIT.store(false, Ordering::Release);
+   }
    let mut guard = active_modal();
    guard.open(modal, Instant::now());
    drop(guard);
@@ -1818,12 +1843,16 @@ pub fn open_image(url: String, rc_img: usize) {
 /// Opens the native `ReviewDB` reviews modal for `user_id`.
 pub fn open_reviews(user_id: u64) {
    resolve_pending_choice();
+   PENDING_REVIEW_SUBMIT.store(false, Ordering::Release);
+   PENDING_REVIEW_CLEAR.store(true, Ordering::Release);
    set_active(ActiveModal::Reviews { user_id });
 }
 
 /// Closes an open modal cleanly.
 fn close_active() {
    resolve_pending_choice();
+   REVIEW_SUBMIT_ACTION.store(0, Ordering::Release);
+   PENDING_REVIEW_SUBMIT.store(false, Ordering::Release);
    let mut guard = active_modal();
    let released_img = match guard.active.as_ref() {
       Some(ActiveModal::Page { id, .. }) => {
@@ -1968,6 +1997,7 @@ fn install_mouse_down_fallback(image: &Image<'static>, div: &desktop::DivLayout)
 /// window root render, then hooks `WindowRoot::render`.
 #[expect(clippy::too_many_lines, reason = "one symbol table per located group")]
 pub fn install(image: &Image<'static>) {
+   phoenix_ui_desktop::set_enter_handler(on_enter_key);
    let (Some(div_into_any), Some(gpui_layout)) = (gpui::div_into_any_addr(), gpui::layout()) else {
       log::warn!("desktop modal: GPUI builders unavailable, skipping");
       return;
@@ -2211,6 +2241,7 @@ unsafe fn ensure_field_entity(
       FieldSlot::Url => &mut guard.url,
       FieldSlot::Code => &mut guard.code,
       FieldSlot::Search => &mut guard.search,
+      FieldSlot::Review => &mut guard.review,
    };
    if let Some(ent) = *slot {
       return Some(ent);
@@ -3331,7 +3362,56 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          ("Profile Banner".to_owned(), None, 3, body, footer)
       },
       Snapshot::Reviews { user_id } => {
-         let (title, body) = crate::profile::build_reviews_modal(user_id);
+         let (title, mut body, composer_input) = crate::profile::build_reviews_modal(user_id);
+         if let Some((_placeholder, action_id)) = composer_input {
+            REVIEW_SUBMIT_ACTION.store(action_id, Ordering::Release);
+            if let Some(ref mut b) = body
+               && let Some(tf) = FIELD_SYM.get()
+               && let Some(ent) = unsafe {
+                  ensure_field_entity(app, window, FieldSlot::Review, "Write a review")
+               }
+            {
+               if PENDING_REVIEW_CLEAR.swap(false, Ordering::AcqRel) {
+                  // SAFETY: `app` is live and `ent` is its field entity.
+                  let field = unsafe { field_ptr(app, &ent) };
+                  // SAFETY: `field` is the live `FieldState` behind `ent`.
+                  unsafe { write_field_pending(tf, field, "") };
+               }
+               if PENDING_REVIEW_SUBMIT.swap(false, Ordering::AcqRel) {
+                  // SAFETY: `app` is live and `ent` is not leased during render.
+                  let raw = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
+                  let text = raw.trim().to_owned();
+                  if !text.is_empty() {
+                     // SAFETY: `app` is live and `ent` is its field entity.
+                     let field = unsafe { field_ptr(app, &ent) };
+                     // SAFETY: clears the box immediately after capturing text.
+                     unsafe { write_field_pending(tf, field, "") };
+                     crate::profile::submit_review(action_id, text);
+                  }
+               }
+               // SAFETY: constructs hosted `TextInput` from `&Entity<FieldState>`
+               // in a buffer that fits it and converts to `AnyElement`.
+               let mut ti_any = unsafe {
+                  let mut any = MaybeUninit::<RawAnyElement>::uninit();
+                  let mut ti = RawTextInput::zeroed();
+                  (tf.text_input_new)(&raw mut ti, &raw const ent);
+                  (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
+                  any.assume_init()
+               };
+               if let Some(mut wrap) = gpui::v_stack(0.0) {
+                  gpui::style_div(&mut wrap, |s| {
+                     s.length(s.at.size[0], W_FULL);
+                     s.length(s.at.padding[0], gpui_px(6.0));
+                  });
+                  if gpui::push_any(&mut wrap, &mut ti_any) {
+                     *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), wrap);
+                  }
+               }
+            }
+         } else {
+            REVIEW_SUBMIT_ACTION.store(0, Ordering::Release);
+            PENDING_REVIEW_SUBMIT.store(false, Ordering::Release);
+         }
          (title, None, 3, body, Vec::new())
       },
       Snapshot::CodeEditor(ed) => {

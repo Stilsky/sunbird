@@ -74,6 +74,7 @@ enum CacheEntry {
 enum WorkerMsg {
    Fetch(u64),
    Invoke(u64),
+   Submit(u64, String),
 }
 
 const MAX_CACHE: usize = 32;
@@ -173,6 +174,9 @@ fn ensure_worker() -> &'static mpsc::Sender<WorkerMsg> {
                      // never hold the engine lock across this call.
                      crate::js::ui::invoke_inline_profile_action(action_id);
                   },
+                  WorkerMsg::Submit(action_id, value) => {
+                     crate::js::ui::submit_inline_profile_input(action_id, value);
+                  },
                }
             }
          });
@@ -206,8 +210,18 @@ fn lookup_or_fetch(user_id: u64) -> Option<Vec<InlineBlock>> {
    None
 }
 
-/// Builds `(title, body)` for [`crate::modal::open_reviews`].
-pub fn build_reviews_modal(user_id: u64) -> (String, Option<crate::gpui::RawDiv>) {
+/// Submits text typed directly into the inline Reviews modal textbox on the
+/// profile worker thread.
+pub fn submit_review(action_id: u64, text: String) {
+   if action_id != 0 {
+      let _ = ensure_worker().send(WorkerMsg::Submit(action_id, text));
+   }
+}
+
+/// Builds `(title, body, composer_input)` for [`crate::modal::open_reviews`].
+pub fn build_reviews_modal(
+   user_id: u64,
+) -> (String, Option<crate::gpui::RawDiv>, Option<(String, u64)>) {
    let blocks = lookup_or_fetch(user_id);
    let title = blocks
       .as_deref()
@@ -218,12 +232,21 @@ pub fn build_reviews_modal(user_id: u64) -> (String, Option<crate::gpui::RawDiv>
          })
       })
       .unwrap_or_else(|| "User Reviews".to_owned());
+   let composer_input = blocks.as_deref().and_then(|list| {
+      list.iter().find_map(|blk| match blk {
+         InlineBlock::Input {
+            placeholder,
+            action_id,
+         } => Some((placeholder.clone(), *action_id)),
+         _ => None,
+      })
+   });
    let body = std::panic::catch_unwind(|| {
       crate::gpui::build_reviews_modal_body(blocks.as_deref(), &ACTION_CLICK_VTBL)
    })
    .ok()
    .flatten();
-   (title, body)
+   (title, body, composer_input)
 }
 
 /// Rust ABI matching GPUI's `MouseDownEvent` listener (`gpui::element_press`).
@@ -312,8 +335,10 @@ mod x86 {
       window: *mut c_void,
       cx: *mut c_void,
    ) -> *mut RawAnyElement;
+   type StateThemeFn = unsafe extern "C" fn(state: *const c_void) -> u8;
 
    static ORIG_FOOTER: OnceLock<PopoutFooterFn> = OnceLock::new();
+   static STATE_THEME_FN: OnceLock<StateThemeFn> = OnceLock::new();
    static USER_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
    static VARIANT_OFFSET: AtomicUsize = AtomicUsize::new(0);
    static LOGGED_FOOTER: AtomicBool = AtomicBool::new(false);
@@ -338,6 +363,11 @@ mod x86 {
       };
       USER_ID_OFFSET.store(located.user_id_offset, Ordering::Release);
       VARIANT_OFFSET.store(located.variant_offset, Ordering::Release);
+      if let Some(addr) = located.state_theme_fn {
+         // SAFETY: `state_theme_fn` is a 1-arg read-only helper on `state`
+         // located from `UserProfileView::render` and `popout_footer`.
+         let _ = STATE_THEME_FN.set(unsafe { std::mem::transmute::<usize, StateThemeFn>(addr) });
+      }
 
       // SAFETY: runs from `prepare` before Discord's threads; `footer_detour`
       // matches the verified 5-arg `AnyElement` sret ABI of `popout_footer`.
@@ -351,10 +381,11 @@ mod x86 {
       } {
          let _ = ORIG_FOOTER.set(orig);
          log::info!(
-            "desktop profile modal: hooked popout_footer @ {:#x} (user_id +{:#x}, variant +{:#x})",
+            "desktop profile modal: hooked popout_footer @ {:#x} (user_id +{:#x}, variant +{:#x}, theme {:?})",
             located.popout_footer,
             located.user_id_offset,
             located.variant_offset,
+            located.state_theme_fn,
          );
       }
    }
@@ -409,9 +440,27 @@ mod x86 {
       if !LOGGED_FOOTER.swap(true, Ordering::Relaxed) {
          log::info!("desktop profile modal: compact User Reviews card active (variant {variant})");
       }
+      let custom_profile_theme_light = if let Some(theme_fn) = STATE_THEME_FN.get().copied()
+         && !state.is_null()
+      {
+         // SAFETY: `state` is Discord's live profile render state, and
+         // `theme_fn` returns `0` (light Nitro), `1` (dark Nitro), or `2` (none).
+         match unsafe { theme_fn(state) } {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+         }
+      } else {
+         None
+      };
       let blocks = lookup_or_fetch(user_id);
       let Some(card) = std::panic::catch_unwind(|| {
-         gpui::build_reviews_popout_card(user_id, blocks.as_deref(), &OPEN_REVIEWS_VTBL)
+         gpui::build_reviews_popout_card(
+            user_id,
+            blocks.as_deref(),
+            custom_profile_theme_light,
+            &OPEN_REVIEWS_VTBL,
+         )
       })
       .ok()
       .flatten() else {
