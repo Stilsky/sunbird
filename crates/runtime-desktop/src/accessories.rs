@@ -39,9 +39,26 @@ use crate::{
    },
 };
 
+/// Offset of the mentioned/replied row background color inside `RowColors`
+/// (verified in `RowColors::from_theme` at `0x144ee63d2` and `build_message_body`
+/// at `0x144f6052f`: `config + 0x1E0 + 0x04`).
+const ROW_COLORS_MENTION_BG_DELTA: usize = 0x04;
+/// Offset of the mentioned/replied row hover background color inside `RowColors`
+/// (verified at `0x144ee63d5` and `0x144f6052a`: `config + 0x1E0 + 0x08`).
+const ROW_COLORS_MENTION_HOVER_BG_DELTA: usize = 0x08;
+/// Offset of the mentioned/replied left accent bar color inside `RowColors`
+/// (verified at `0x144ee63dc` and `0x144f60525`: `config + 0x1E0 + 0x0C`).
+const ROW_COLORS_MENTION_BAR_DELTA: usize = 0x0C;
 /// Offset of the pending/sending message text color inside `RowColors`
 /// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
 const ROW_COLORS_MUTED_DELTA: usize = 0x34;
+/// Warm yellow mention/reply highlight background (`#F8A30014`, `0xRRGGBBAA`),
+/// matching Discord's `message-mentioned-background-default` and Vencord's
+/// `(43, 37, 28)` over Ash `#1A1A1E`.
+const VENCORD_MENTION_BG_RGBA: u32 = 0xF8A3_0014;
+/// Warm yellow mention/reply hover background (`#F8A3000A`, `0xRRGGBBAA`),
+/// matching Discord's `message-mentioned-background-hover`.
+const VENCORD_MENTION_HOVER_BG_RGBA: u32 = 0xF8A3_000A;
 
 type OptimisticDeleteFn =
    unsafe extern "C" fn(store: *mut c_void, args: *const *const u64, meta: *const c_void) -> u8;
@@ -111,6 +128,7 @@ static ORIG_OPT_DELETE: [OnceLock<OptimisticDeleteFn>; MAX_DELETES] =
    [const { OnceLock::new() }; MAX_DELETES];
 static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static BODY_COLORS_BLOCK: AtomicUsize = AtomicUsize::new(0);
 static BODY_COLORS: OnceLock<Vec<usize>> = OnceLock::new();
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
@@ -372,7 +390,10 @@ fn install_body_tint(
       },
    };
    let color_offsets = match body.colors {
-      BodyColors::Block(colors_off) => vec![colors_off, colors_off + ROW_COLORS_MUTED_DELTA],
+      BodyColors::Block(colors_off) => {
+         BODY_COLORS_BLOCK.store(colors_off, Ordering::Release);
+         vec![colors_off, colors_off + ROW_COLORS_MUTED_DELTA]
+      },
       BodyColors::Picks(offsets) => offsets,
    };
    let (body_fn, msg_id_off) = (body.func, body.message_id);
@@ -415,39 +436,85 @@ unsafe extern "C" fn build_body_detour(
       // SAFETY: forwards all arguments verbatim to the original body builder.
       return unsafe { orig(msg, config, a2, a3, s0, s1) };
    };
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 || msg.is_null() || config.is_null() {
+   if msg.is_null() || config.is_null() {
       // SAFETY: forwards all arguments verbatim to the original body builder.
       return unsafe { orig(msg, config, a2, a3, s0, s1) };
    }
 
-   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
-   // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
-   // decoded from `build_message_body`'s own `message_id` read.
-   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
-   let Some(argb) = (message_id != 0)
-      .then(|| lookup_cached_tint(message_id))
-      .flatten()
-   else {
-      // SAFETY: no tint for this message; forward verbatim.
-      return unsafe { orig(msg, config, a2, a3, s0, s1) };
+   let tint = if ACTIVE_COUNT.load(Ordering::Relaxed) > 0 {
+      let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+      // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
+      // decoded from `build_message_body`'s own `message_id` read.
+      let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
+      (message_id != 0)
+         .then(|| lookup_cached_tint(message_id))
+         .flatten()
+   } else {
+      None
    };
 
-   let rgba = argb_to_rgba(argb);
    let base = config.cast::<u8>();
+   let block_off = BODY_COLORS_BLOCK.load(Ordering::Acquire);
+   // Replace the gray mention/reply highlight background (and hover) with warm
+   // yellow whenever `RowColors` carries a yellow/amber mention bar (`#EA9800FF`).
+   let mention_slots = (block_off != 0)
+      .then(|| {
+         // SAFETY: `config` lives on `MessageRow::render`'s stack frame and
+         // `block_off` is its decoded `RowColors` struct offset.
+         let bar = unsafe {
+            base
+               .add(block_off + ROW_COLORS_MENTION_BAR_DELTA)
+               .cast::<u32>()
+               .read_unaligned()
+         };
+         let is_amber =
+            (bar >> 24) >= 0xC0 && ((bar >> 16) & 0xFF) >= 0x70 && ((bar >> 8) & 0xFF) <= 0x40;
+         is_amber.then_some((
+            block_off + ROW_COLORS_MENTION_BG_DELTA,
+            block_off + ROW_COLORS_MENTION_HOVER_BG_DELTA,
+         ))
+      })
+      .flatten();
+
+   if tint.is_none() && mention_slots.is_none() {
+      // SAFETY: no tint or mention background override; forward verbatim.
+      return unsafe { orig(msg, config, a2, a3, s0, s1) };
+   }
+
    // SAFETY: `config` lives on `MessageRow::render`'s thread-local stack frame;
-   // we temporarily override its POD `u32` `0xRRGGBBAA` body text color slots
-   // decoded by `message::message_body` and restore them on return.
+   // we temporarily override POD `u32` `0xRRGGBBAA` color slots decoded by
+   // `message::message_body` and restore them on return.
    unsafe {
-      let saved: Vec<u32> = colors
-         .iter()
-         .map(|&at| base.add(at).cast::<u32>().read_unaligned())
-         .collect();
-      for &at in colors {
-         base.add(at).cast::<u32>().write_unaligned(rgba);
-      }
+      let saved_mention = mention_slots.map(|(bg_at, hover_at)| {
+         let old_bg = base.add(bg_at).cast::<u32>().read_unaligned();
+         let old_hover = base.add(hover_at).cast::<u32>().read_unaligned();
+         base.add(bg_at).cast::<u32>().write_unaligned(VENCORD_MENTION_BG_RGBA);
+         base
+            .add(hover_at)
+            .cast::<u32>()
+            .write_unaligned(VENCORD_MENTION_HOVER_BG_RGBA);
+         (bg_at, old_bg, hover_at, old_hover)
+      });
+      let saved_tint = tint.map(|argb| {
+         let rgba = argb_to_rgba(argb);
+         let saved: Vec<u32> = colors
+            .iter()
+            .map(|&at| base.add(at).cast::<u32>().read_unaligned())
+            .collect();
+         for &at in colors {
+            base.add(at).cast::<u32>().write_unaligned(rgba);
+         }
+         saved
+      });
       let out = orig(msg, config, a2, a3, s0, s1);
-      for (&at, color) in colors.iter().zip(saved) {
-         base.add(at).cast::<u32>().write_unaligned(color);
+      if let Some(saved) = saved_tint {
+         for (&at, color) in colors.iter().zip(saved) {
+            base.add(at).cast::<u32>().write_unaligned(color);
+         }
+      }
+      if let Some((bg_at, old_bg, hover_at, old_hover)) = saved_mention {
+         base.add(bg_at).cast::<u32>().write_unaligned(old_bg);
+         base.add(hover_at).cast::<u32>().write_unaligned(old_hover);
       }
       out
    }
